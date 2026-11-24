@@ -7215,31 +7215,139 @@ app.post('/api/user/preferences', async (req: Request, res: Response) => {
 
 // ============================================================================
 // 23. AI HOSPITAL ASSISTANT PROXY -> RAILWAY ADVANCED RAG FASTAPI BACKEND
+//     (Supabase PostgreSQL + pgvector retrieval -> Groq LLM generation)
 // ============================================================================
 
 const DEFAULT_RAILWAY_RAG_BASE_URL = 'https://advancerag-production.up.railway.app';
-const RAILWAY_RAG_TIMEOUT_MS = 30000;
+const RAILWAY_RAG_TIMEOUT_MS = 45000;
+const SAFE_RAG_SESSION_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 
-function getRailwayRagConfig() {
-  const baseUrl = (
-    process.env.RAG_API_BASE_URL?.trim() || DEFAULT_RAILWAY_RAG_BASE_URL
-  ).replace(/\/+$/, '');
+function getRailwayRagConfig(): { baseUrl: string; chatEndpoint: string; apiKey: string } {
+  const rawConfiguredUrl =
+    process.env.RAG_API_BASE_URL?.trim() ||
+    process.env.RAG_API_URL?.trim() ||
+    DEFAULT_RAILWAY_RAG_BASE_URL;
+
+  const strippedUrl = rawConfiguredUrl
+    .replace(/\/+$/, '')
+    .replace(/\/api\/rag\/chat$/i, '');
+
+  let baseUrl = DEFAULT_RAILWAY_RAG_BASE_URL;
+  try {
+    const parsed = new URL(strippedUrl);
+    if (
+      parsed.protocol === 'https:' ||
+      (parsed.protocol === 'http:' && process.env.NODE_ENV !== 'production')
+    ) {
+      baseUrl = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    }
+  } catch {
+    baseUrl = DEFAULT_RAILWAY_RAG_BASE_URL;
+  }
+
   const apiKey =
     process.env.RAG_API_KEY?.trim() ||
     process.env.RAILWAY_RAG_API_KEY?.trim() ||
     '';
 
-  return { baseUrl, apiKey };
+  return {
+    baseUrl,
+    chatEndpoint: `${baseUrl}/api/rag/chat`,
+    apiKey,
+  };
 }
 
 function normalizeRagSessionId(raw: unknown): string {
   if (typeof raw === 'string') {
     const cleaned = raw.trim().slice(0, 128);
-    if (cleaned.length >= 1) {
+    if (SAFE_RAG_SESSION_ID_REGEX.test(cleaned) && !cleaned.includes('..')) {
       return cleaned;
     }
   }
   return `mediai-${crypto.randomUUID()}`;
+}
+
+function isValidRagSessionIdParam(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const cleaned = raw.trim();
+  return SAFE_RAG_SESSION_ID_REGEX.test(cleaned) && !cleaned.includes('..');
+}
+
+function normalizeHospitalRole(raw: unknown): HospitalRole | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.toLowerCase().trim();
+  if (
+    normalized === 'patient' ||
+    normalized === 'doctor' ||
+    normalized === 'staff' ||
+    normalized === 'admin'
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+/**
+ * Optionally resolves authenticated MediAI user role from the caller's Bearer JWT
+ * without blocking unauthenticated visitors on the login screen.
+ * The caller's Supabase JWT is never forwarded to the external Railway service.
+ */
+async function resolveOptionalMediAiUserRole(req: Request): Promise<{
+  authenticated: boolean;
+  role: HospitalRole | null;
+}> {
+  const authHeader = req.headers['authorization'];
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { authenticated: false, role: null };
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { authenticated: false, role: null };
+  }
+
+  if (token.startsWith('mediai_') || token.startsWith('demo-')) {
+    try {
+      if (token.startsWith('mediai_')) {
+        const payloadPart = token.replace(/^mediai_[a-z0-9_]*_/, '');
+        const decoded = JSON.parse(Buffer.from(payloadPart, 'base64').toString('utf-8'));
+        const normalizedRole = normalizeHospitalRole(decoded?.role);
+        return { authenticated: true, role: normalizedRole };
+      }
+    } catch {
+      // Ignore malformed preview token
+    }
+    return { authenticated: false, role: null };
+  }
+
+  const client = getSupabaseAdmin();
+  if (!isDatabaseConnected || !client) {
+    return { authenticated: false, role: null };
+  }
+
+  try {
+    const {
+      data: { user },
+      error,
+    } = await client.auth.getUser(token);
+    if (error || !user) {
+      return { authenticated: false, role: null };
+    }
+
+    const { data: appUser } = await client
+      .from('app_users')
+      .select('role, is_active')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (appUser && appUser.is_active !== false) {
+      return { authenticated: true, role: normalizeHospitalRole(appUser.role) };
+    }
+  } catch {
+    // Non-blocking: chat remains accessible even if role lookup encounters a transient issue
+  }
+
+  return { authenticated: false, role: null };
 }
 
 app.post('/api/ai/chat', async (req: Request, res: Response) => {
@@ -7266,22 +7374,31 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   }
 
   const sessionId = normalizeRagSessionId(req.body?.session_id ?? req.body?.sessionId);
-  const { baseUrl, apiKey } = getRailwayRagConfig();
-  const endpoint = `${baseUrl}/api/rag/chat`;
+  const { chatEndpoint, apiKey } = getRailwayRagConfig();
+
+  if (!apiKey) {
+    return res.status(502).json({
+      success: false,
+      message:
+        'Unable to authenticate with the MediAI Assistant backend. Please ensure RAG_API_KEY is configured on the server.',
+      isConfigured: false,
+    });
+  }
+
+  // Preserve authenticated MediAI user role context server-side (never sent as user JWT to Railway)
+  const userContext = await resolveOptionalMediAiUserRole(req);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
+    Authorization: `Bearer ${apiKey}`,
   };
-  if (apiKey) {
-    headers['Authorization'] = `Bearer ${apiKey}`;
-  }
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), RAILWAY_RAG_TIMEOUT_MS);
 
   try {
-    const upstreamRes = await fetch(endpoint, {
+    const upstreamRes = await fetch(chatEndpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -7350,6 +7467,8 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       reply: payload.answer,
       sessionId: typeof payload.session_id === 'string' ? payload.session_id : sessionId,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      ...(Array.isArray(payload.sources) ? { sources: payload.sources } : {}),
+      ...(userContext.authenticated && userContext.role ? { userRole: userContext.role } : {}),
       isConfigured: true,
     });
   } catch (err: any) {
@@ -7373,17 +7492,33 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
 });
 
 app.delete('/api/ai/session/:sessionId', async (req: Request, res: Response) => {
-  const sessionId = normalizeRagSessionId(req.params.sessionId);
-  const { baseUrl, apiKey } = getRailwayRagConfig();
-  const endpoint = `${baseUrl}/api/rag/session/${encodeURIComponent(sessionId)}`;
-
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (apiKey) {
-    headers['Authorization'] = `Bearer ${apiKey}`;
+  if (!isValidRagSessionIdParam(req.params.sessionId)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid session identifier.',
+    });
   }
 
+  const sessionId = req.params.sessionId.trim();
+  const { baseUrl, apiKey } = getRailwayRagConfig();
+
+  if (!apiKey) {
+    return res.status(502).json({
+      success: false,
+      message: 'Assistant service authentication is not configured on the server.',
+      isConfigured: false,
+    });
+  }
+
+  const endpoint = `${baseUrl}/api/rag/session/${encodeURIComponent(sessionId)}`;
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+  };
+
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
 
   try {
     const upstreamRes = await fetch(endpoint, {
