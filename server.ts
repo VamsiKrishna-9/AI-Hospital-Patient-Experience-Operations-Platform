@@ -7235,7 +7235,12 @@ const DEFAULT_RAILWAY_RAG_BASE_URL = 'https://advancerag-production.up.railway.a
 const RAILWAY_RAG_TIMEOUT_MS = 45000;
 const SAFE_RAG_SESSION_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 
-function getRailwayRagConfig(): { baseUrl: string; chatEndpoint: string; apiKey: string } {
+function getRailwayRagConfig(): {
+  baseUrl: string;
+  chatEndpoint: string;
+  embedEndpoint: string;
+  apiKey: string;
+} {
   const rawConfiguredUrl =
     process.env.RAG_API_BASE_URL?.trim() ||
     process.env.RAG_API_URL?.trim() ||
@@ -7243,7 +7248,7 @@ function getRailwayRagConfig(): { baseUrl: string; chatEndpoint: string; apiKey:
 
   const strippedUrl = rawConfiguredUrl
     .replace(/\/+$/, '')
-    .replace(/\/api\/rag\/chat$/i, '');
+    .replace(/\/api\/rag(?:\/(?:chat|embed))?$/i, '');
 
   let baseUrl = DEFAULT_RAILWAY_RAG_BASE_URL;
   try {
@@ -7266,6 +7271,7 @@ function getRailwayRagConfig(): { baseUrl: string; chatEndpoint: string; apiKey:
   return {
     baseUrl,
     chatEndpoint: `${baseUrl}/api/rag/chat`,
+    embedEndpoint: `${baseUrl}/api/rag/embed`,
     apiKey,
   };
 }

@@ -299,83 +299,313 @@ export function chunkDocumentText(
   return chunks;
 }
 
+export interface EmbeddingGenerationResult {
+  success: boolean;
+  embeddings?: number[][];
+  model?: string;
+  provider?: 'railway' | 'gemini';
+  statusCode?: number;
+  error?: string;
+}
+
+const RAILWAY_EMBED_BATCH_SIZE = 50; // Safely below Railway FastAPI maxItems: 200
+const RAILWAY_EMBED_TIMEOUT_MS = 60000; // Accommodates SentenceTransformers CPU inference & cold starts
+
+export function resolveRailwayEmbedEndpoint(baseUrl: string): string {
+  const cleanedBase = (baseUrl || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api\/rag(?:\/(?:chat|embed))?$/i, '');
+  return `${cleanedBase}/api/rag/embed`;
+}
+
+function isValidEmbeddingVector(vec: unknown): vec is number[] {
+  return (
+    Array.isArray(vec) &&
+    vec.length > 0 &&
+    vec.every((v) => typeof v === 'number' && Number.isFinite(v))
+  );
+}
+
+function sanitizeUpstreamErrorDetail(rawText: string): string {
+  if (!rawText) return '';
+  try {
+    const parsed = JSON.parse(rawText);
+    if (typeof parsed?.detail === 'string') return parsed.detail.slice(0, 240);
+    if (Array.isArray(parsed?.detail)) {
+      return parsed.detail
+        .map((item: any) => item?.msg || item?.type)
+        .filter(Boolean)
+        .join('; ')
+        .slice(0, 240);
+    }
+    if (typeof parsed?.message === 'string') return parsed.message.slice(0, 240);
+  } catch {
+    // Non-JSON upstream error body
+  }
+  return rawText.replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
+async function fetchRailwayEmbeddingBatch(
+  endpoint: string,
+  apiKey: string,
+  batch: string[],
+  batchIndex: number,
+  totalBatches: number
+): Promise<{
+  ok: boolean;
+  embeddings?: number[][];
+  model?: string;
+  statusCode?: number;
+  error?: string;
+  retryable?: boolean;
+}> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RAILWAY_EMBED_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ texts: batch }),
+      signal: controller.signal,
+    });
+
+    const elapsedMs = Date.now() - startedAt;
+    const rawBody = await res.text();
+
+    if (!res.ok) {
+      const detail = sanitizeUpstreamErrorDetail(rawBody);
+      console.error(
+        `[Role-Based RAG][Embed] Railway HTTP ${res.status} (${elapsedMs}ms) | endpoint=${endpoint} | batch=${batchIndex + 1}/${totalBatches} (size=${batch.length}) | detail=${detail || 'none'}`
+      );
+
+      if (res.status === 401 || res.status === 403) {
+        return {
+          ok: false,
+          statusCode: res.status,
+          retryable: false,
+          error: `Railway embedding authentication failed (HTTP ${res.status}). Verify RAG_API_KEY on the MediAI server matches the Railway Advanced RAG service.`,
+        };
+      }
+
+      if (res.status === 422) {
+        return {
+          ok: false,
+          statusCode: res.status,
+          retryable: false,
+          error: `Railway embedding request rejected (HTTP 422): ${detail || 'Invalid texts payload.'}`,
+        };
+      }
+
+      return {
+        ok: false,
+        statusCode: res.status,
+        retryable: res.status >= 500 || res.status === 429,
+        error: `Railway embedding service returned HTTP ${res.status}${detail ? `: ${detail}` : '.'}`,
+      };
+    }
+
+    let data: any = null;
+    try {
+      data = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      console.error(
+        `[Role-Based RAG][Embed] Invalid JSON response from Railway (HTTP ${res.status}, ${elapsedMs}ms) | endpoint=${endpoint}`
+      );
+      return {
+        ok: false,
+        statusCode: res.status,
+        retryable: true,
+        error: 'Railway embedding service returned an invalid JSON payload.',
+      };
+    }
+
+    const rawEmbeddings = data?.embeddings;
+    if (
+      !Array.isArray(rawEmbeddings) ||
+      rawEmbeddings.length !== batch.length ||
+      !rawEmbeddings.every(isValidEmbeddingVector)
+    ) {
+      console.error(
+        `[Role-Based RAG][Embed] Unexpected embeddings payload shape (HTTP ${res.status}, ${elapsedMs}ms) | expected=${batch.length} | received=${Array.isArray(rawEmbeddings) ? rawEmbeddings.length : typeof rawEmbeddings}`
+      );
+      return {
+        ok: false,
+        statusCode: res.status,
+        retryable: false,
+        error: `Railway embedding response did not return ${batch.length} valid embedding vectors.`,
+      };
+    }
+
+    const modelName =
+      typeof data?.model === 'string' && data.model.trim()
+        ? data.model.trim()
+        : 'sentence-transformers/all-MiniLM-L6-v2';
+
+    console.log(
+      `[Role-Based RAG][Embed] Railway HTTP ${res.status} (${elapsedMs}ms) | batch=${batchIndex + 1}/${totalBatches} | vectors=${rawEmbeddings.length} | dims=${rawEmbeddings[0].length} | model=${modelName}`
+    );
+
+    return {
+      ok: true,
+      embeddings: rawEmbeddings,
+      model: modelName,
+      statusCode: res.status,
+    };
+  } catch (err: any) {
+    const elapsedMs = Date.now() - startedAt;
+    const isTimeout = err?.name === 'AbortError';
+    const errMsg = isTimeout
+      ? `Railway embedding request timed out after ${Math.round(RAILWAY_EMBED_TIMEOUT_MS / 1000)}s.`
+      : `Unable to connect to Railway embedding endpoint: ${err?.message || 'Network error'}`;
+
+    console.error(
+      `[Role-Based RAG][Embed] Railway fetch error (${elapsedMs}ms) | endpoint=${endpoint} | batch=${batchIndex + 1}/${totalBatches} | timeout=${isTimeout} | error=${err?.message || err}`
+    );
+
+    return {
+      ok: false,
+      retryable: true,
+      error: errMsg,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Generate real vector embeddings for text inputs.
- * Order of preference:
- *  1. Existing Railway Advanced RAG embedding endpoint (POST ${baseUrl}/api/rag/embed)
- *  2. Existing server-side Gemini embedding model (text-embedding-004) when GEMINI_API_KEY is configured
- * Never generates random or dummy vectors.
+ * Primary provider: Existing Railway Advanced RAG API (POST /api/rag/embed) with Bearer RAG_API_KEY.
+ * - Batches requests (50 texts/batch) to stay safely under Railway's maxItems=200 limit.
+ * - Does NOT require GEMINI_API_KEY when Railway embeddings succeed.
+ * - Never generates random or dummy vectors.
  */
 export async function generateRealEmbeddings(
   texts: string[],
   railwayConfig: { baseUrl: string; apiKey: string }
-): Promise<{ embeddings: number[][]; model: string } | null> {
-  if (texts.length === 0) return null;
+): Promise<EmbeddingGenerationResult> {
+  const cleanedTexts = texts.map((t) => t.trim()).filter(Boolean);
+  if (cleanedTexts.length === 0) {
+    return {
+      success: false,
+      error: 'No non-empty text chunks available for embedding generation.',
+    };
+  }
 
-  // 1. Try existing Railway Advanced RAG embedding endpoint if exposed
-  if (railwayConfig.baseUrl && railwayConfig.apiKey) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
-    try {
-      const res = await fetch(`${railwayConfig.baseUrl}/api/rag/embed`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Bearer ${railwayConfig.apiKey}`,
-        },
-        body: JSON.stringify({ texts }),
-        signal: controller.signal,
-      });
+  const baseUrl = (railwayConfig.baseUrl || '').trim();
+  const apiKey = (railwayConfig.apiKey || '').trim();
 
-      if (res.ok) {
-        const data: any = await res.json().catch(() => null);
-        if (
-          data &&
-          Array.isArray(data.embeddings) &&
-          data.embeddings.length === texts.length &&
-          Array.isArray(data.embeddings[0])
-        ) {
-          return {
-            embeddings: data.embeddings,
-            model: typeof data.model === 'string' ? data.model : 'railway-rag-embedding',
-          };
-        }
-      }
-    } catch {
-      // Railway /api/rag/embed not yet deployed; fall through to configured embedding model
-    } finally {
-      clearTimeout(timer);
+  if (!baseUrl) {
+    console.error('[Role-Based RAG][Embed] Missing RAG_API_BASE_URL configuration.');
+    return {
+      success: false,
+      error: 'RAG_API_BASE_URL is not configured on the MediAI server.',
+    };
+  }
+
+  if (!apiKey) {
+    console.error(
+      '[Role-Based RAG][Embed] Missing RAG_API_KEY on server; cannot authenticate with Railway /api/rag/embed.'
+    );
+    return {
+      success: false,
+      statusCode: 401,
+      error:
+        'RAG_API_KEY is not configured on the MediAI server. Configure RAG_API_KEY and retry Reprocess.',
+    };
+  }
+
+  const endpoint = resolveRailwayEmbedEndpoint(baseUrl);
+  const allEmbeddings: number[][] = [];
+  let detectedModel = 'sentence-transformers/all-MiniLM-L6-v2';
+  const totalBatches = Math.ceil(cleanedTexts.length / RAILWAY_EMBED_BATCH_SIZE);
+
+  let railwayFailure: { statusCode?: number; error: string } | null = null;
+
+  for (let b = 0; b < totalBatches; b++) {
+    const start = b * RAILWAY_EMBED_BATCH_SIZE;
+    const batch = cleanedTexts.slice(start, start + RAILWAY_EMBED_BATCH_SIZE);
+
+    let outcome = await fetchRailwayEmbeddingBatch(endpoint, apiKey, batch, b, totalBatches);
+
+    // One automatic retry on transient timeout / 5xx / network error
+    if (!outcome.ok && outcome.retryable) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      outcome = await fetchRailwayEmbeddingBatch(endpoint, apiKey, batch, b, totalBatches);
+    }
+
+    if (!outcome.ok || !outcome.embeddings) {
+      railwayFailure = {
+        statusCode: outcome.statusCode,
+        error: outcome.error || 'Railway embedding request failed.',
+      };
+      break;
+    }
+
+    allEmbeddings.push(...outcome.embeddings);
+    if (outcome.model) {
+      detectedModel = outcome.model;
     }
   }
 
-  // 2. Fallback to existing server-side Gemini embedding model when GEMINI_API_KEY is available
+  if (!railwayFailure && allEmbeddings.length === cleanedTexts.length) {
+    return {
+      success: true,
+      embeddings: allEmbeddings,
+      model: detectedModel,
+      provider: 'railway',
+      statusCode: 200,
+    };
+  }
+
+  // Only attempt Gemini fallback if Railway explicitly returned 404 (endpoint absent) AND GEMINI_API_KEY is set
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
-  if (geminiApiKey && geminiApiKey.length > 10) {
+  if (railwayFailure?.statusCode === 404 && geminiApiKey && geminiApiKey.length > 10) {
     try {
       const ai = new GoogleGenAI({ apiKey: geminiApiKey });
       const embeddings: number[][] = [];
       const modelName = 'text-embedding-004';
 
-      for (const text of texts) {
+      for (const text of cleanedTexts) {
         const response = await ai.models.embedContent({
           model: modelName,
           contents: text,
         });
         const values = response?.embeddings?.[0]?.values;
         if (!Array.isArray(values) || values.length === 0) {
-          return null;
+          return {
+            success: false,
+            error: 'Gemini embedding fallback returned empty vector values.',
+          };
         }
         embeddings.push(values);
       }
 
-      return { embeddings, model: modelName };
+      return {
+        success: true,
+        embeddings,
+        model: modelName,
+        provider: 'gemini',
+        statusCode: 200,
+      };
     } catch (err: any) {
-      console.warn('[Role-Based RAG] Gemini embedding fallback unavailable:', err?.message || err);
+      console.warn('[Role-Based RAG][Embed] Gemini fallback failed:', err?.message || err);
     }
   }
 
-  return null;
+  return {
+    success: false,
+    statusCode: railwayFailure?.statusCode,
+    error:
+      railwayFailure?.error ||
+      'Unable to generate document embeddings from the Railway Advanced RAG service.',
+  };
 }
 
 export async function ensureRagStorageBucket(client: SupabaseClient): Promise<{
@@ -562,13 +792,22 @@ async function processBufferIntoChunksAndEmbeddings(
       throw new Error('Document did not produce any indexable text chunks.');
     }
 
-    // Step 4: Generate real embeddings (Railway embedding endpoint or configured Gemini model)
+    // Step 4: Generate real embeddings via Railway Advanced RAG POST /api/rag/embed
     const embeddingResult = await generateRealEmbeddings(chunks, railwayConfig);
-    if (!embeddingResult) {
+    if (
+      !embeddingResult.success ||
+      !embeddingResult.embeddings ||
+      embeddingResult.embeddings.length !== chunks.length
+    ) {
       throw new Error(
-        'Embedding generation service unavailable. Expose POST /api/rag/embed on the Railway Advanced RAG API or configure GEMINI_API_KEY on the MediAI server, then click Reprocess.'
+        embeddingResult.error ||
+          'Failed to generate document embeddings from the Railway Advanced RAG API. Please check server logs and click Reprocess.'
       );
     }
+
+    const resolvedEmbeddings = embeddingResult.embeddings;
+    const resolvedEmbeddingModel =
+      embeddingResult.model || 'sentence-transformers/all-MiniLM-L6-v2';
 
     // Step 5 & 6: Replace chunks & embeddings in Supabase PostgreSQL with category + document_id metadata
     const { error: clearErr } = await client
@@ -594,7 +833,7 @@ async function processBufferIntoChunksAndEmbeddings(
         chunk_index: idx,
         total_chunks: chunks.length,
       },
-      embedding: `[${embeddingResult.embeddings[idx].join(',')}]`,
+      embedding: `[${resolvedEmbeddings[idx].join(',')}]`,
     }));
 
     // Insert chunks in batches of 50 to avoid payload limits
@@ -613,7 +852,7 @@ async function processBufferIntoChunksAndEmbeddings(
       .update({
         processing_status: 'Active',
         chunk_count: chunkRows.length,
-        embedding_model: embeddingResult.model,
+        embedding_model: resolvedEmbeddingModel,
         error_message: null,
         processed_at: nowIso,
         updated_at: nowIso,
@@ -945,7 +1184,7 @@ export async function retrieveAuthorizedRagChunks(
   try {
     // 1. Attempt pgvector cosine similarity search filtered strictly by allowedCategories
     const queryEmb = await generateRealEmbeddings([question], railwayConfig);
-    if (queryEmb && queryEmb.embeddings[0]) {
+    if (queryEmb.success && queryEmb.embeddings && queryEmb.embeddings[0]) {
       const { data: vecMatches, error: vecErr } = await client.rpc('match_rag_documents', {
         query_embedding: `[${queryEmb.embeddings[0].join(',')}]`,
         allowed_categories: allowedCategories,
