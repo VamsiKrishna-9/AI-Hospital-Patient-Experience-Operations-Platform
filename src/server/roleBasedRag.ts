@@ -1,0 +1,990 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * MediAI Role-Based RAG Server Module
+ *
+ * Responsibilities:
+ * - Authoritative server-side role -> authorized document category resolution
+ *   (NEVER trusts role or category lists supplied by frontend clients).
+ * - Strict PDF/DOCX validation (extension, MIME type, magic bytes, size limit).
+ * - Supabase Storage persistence (private bucket 'rag-documents').
+ * - Server-side text extraction (pdf-parse v2 for PDF, mammoth for DOCX).
+ * - Overlapping semantic text chunking.
+ * - Real embedding generation (existing Railway RAG embedding endpoint if available,
+ *   or server-side Gemini text-embedding-004 when GEMINI_API_KEY is configured).
+ * - Persistence in Supabase PostgreSQL (public.rag_documents + public.rag_document_chunks).
+ * - Strict category-filtered retrieval (match_rag_documents pgvector RPC +
+ *   search_rag_documents_by_role FTS RPC) ensuring unauthorized categories never
+ *   enter LLM context.
+ */
+
+import crypto from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { PDFParse } from 'pdf-parse';
+import mammoth from 'mammoth';
+import { GoogleGenAI } from '@google/genai';
+
+export const RAG_STORAGE_BUCKET = 'rag-documents';
+export const MAX_RAG_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+
+export const RAG_CATEGORIES = ['patients', 'doctors', 'staff', 'common'] as const;
+export type RagCategory = (typeof RAG_CATEGORIES)[number];
+
+export type RagFileType = 'PDF' | 'DOCX';
+export type RagProcessingStatus = 'Pending' | 'Processing' | 'Active' | 'Failed';
+
+export interface RagDocumentRecord {
+  id: string;
+  title: string;
+  description: string;
+  category: RagCategory;
+  file_name: string;
+  file_type: RagFileType;
+  mime_type: string;
+  file_size_bytes: number;
+  storage_bucket: string;
+  storage_path: string;
+  processing_status: RagProcessingStatus;
+  chunk_count: number;
+  embedding_model: string | null;
+  error_message: string | null;
+  uploaded_by: string | null;
+  uploaded_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+  processed_at: string | null;
+}
+
+export interface RetrievedRagChunk {
+  chunk_id: string;
+  document_id: string;
+  category: RagCategory;
+  title: string;
+  file_name: string;
+  chunk_index: number;
+  content: string;
+  metadata: Record<string, unknown>;
+  similarity: number;
+}
+
+export interface FileValidationOutcome {
+  valid: boolean;
+  fileType?: RagFileType;
+  normalizedMime?: string;
+  error?: string;
+}
+
+/**
+ * Authoritative Role-Based Retrieval Rules:
+ * - patient -> ['patients', 'common']
+ * - doctor  -> ['doctors', 'common']
+ * - staff   -> ['staff', 'common'] (includes 'nurse' staff alias)
+ * - admin   -> ['patients', 'doctors', 'staff', 'common']
+ * - guest / unauthenticated / unknown -> ['common']
+ */
+export function resolveAuthorizedRagCategories(
+  verifiedRole: string | null | undefined
+): RagCategory[] {
+  const normalized = (verifiedRole || '').toLowerCase().trim();
+  switch (normalized) {
+    case 'admin':
+      return ['patients', 'doctors', 'staff', 'common'];
+    case 'doctor':
+      return ['doctors', 'common'];
+    case 'staff':
+    case 'nurse':
+      return ['staff', 'common'];
+    case 'patient':
+      return ['patients', 'common'];
+    default:
+      return ['common'];
+  }
+}
+
+export function isValidRagCategory(value: unknown): value is RagCategory {
+  return (
+    typeof value === 'string' &&
+    (RAG_CATEGORIES as readonly string[]).includes(value.toLowerCase().trim())
+  );
+}
+
+export function normalizeRagCategory(value: unknown): RagCategory | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.toLowerCase().trim();
+  if ((RAG_CATEGORIES as readonly string[]).includes(cleaned)) {
+    return cleaned as RagCategory;
+  }
+  return null;
+}
+
+/**
+ * Defense-in-depth filter verifying no unauthorized category can ever pass through.
+ */
+export function filterChunksByAuthorizedCategories<T extends { category: string }>(
+  chunks: T[],
+  allowedCategories: RagCategory[]
+): T[] {
+  const allowedSet = new Set<string>(allowedCategories);
+  return chunks.filter((chunk) => allowedSet.has(String(chunk.category || '').toLowerCase().trim()));
+}
+
+export function sanitizeStorageFileName(fileName: string): string {
+  const base = fileName.split(/[\\/]/).pop() || 'document';
+  const cleaned = base
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/_{2,}/g, '_')
+    .replace(/^\.+/, '');
+  return cleaned.slice(0, 140) || 'document';
+}
+
+/**
+ * Strict validation for uploaded PDF and DOCX files including magic-byte inspection.
+ */
+export function validateUploadedRagFile(file: {
+  originalname: string;
+  mimetype: string;
+  size: number;
+  buffer: Buffer;
+}): FileValidationOutcome {
+  if (!file || !Buffer.isBuffer(file.buffer)) {
+    return { valid: false, error: 'A valid file upload is required.' };
+  }
+
+  if (file.size <= 0 || file.buffer.length === 0) {
+    return { valid: false, error: 'Uploaded file is empty (0 bytes).' };
+  }
+
+  if (file.size > MAX_RAG_FILE_SIZE_BYTES) {
+    return { valid: false, error: 'Uploaded file exceeds the 25 MB maximum size limit.' };
+  }
+
+  const lowerName = (file.originalname || '').trim().toLowerCase();
+  const hasPdfExt = lowerName.endsWith('.pdf');
+  const hasDocxExt = lowerName.endsWith('.docx');
+
+  if (!hasPdfExt && !hasDocxExt) {
+    return {
+      valid: false,
+      error: 'Unsupported document format. Only PDF and DOCX files are accepted.',
+    };
+  }
+
+  if (hasPdfExt) {
+    // Verify PDF magic bytes: %PDF-
+    const header = file.buffer.subarray(0, 5).toString('ascii');
+    if (header !== '%PDF-') {
+      return {
+        valid: false,
+        error: 'File content does not match a valid PDF header (%PDF-).',
+      };
+    }
+    return {
+      valid: true,
+      fileType: 'PDF',
+      normalizedMime: 'application/pdf',
+    };
+  }
+
+  // Verify DOCX ZIP magic bytes: PK\x03\x04
+  const isZipHeader =
+    file.buffer.length >= 4 &&
+    file.buffer[0] === 0x50 &&
+    file.buffer[1] === 0x4b &&
+    file.buffer[2] === 0x03 &&
+    file.buffer[3] === 0x04;
+
+  if (!isZipHeader) {
+    return {
+      valid: false,
+      error: 'File content does not match a valid DOCX archive signature.',
+    };
+  }
+
+  return {
+    valid: true,
+    fileType: 'DOCX',
+    normalizedMime:
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  };
+}
+
+/**
+ * Extract plain text from PDF or DOCX binary buffers.
+ */
+export async function extractDocumentText(
+  buffer: Buffer,
+  fileType: RagFileType
+): Promise<string> {
+  if (fileType === 'PDF') {
+    const parser = new PDFParse({ data: buffer });
+    try {
+      const result = await parser.getText();
+      return (result?.text || '').trim();
+    } finally {
+      await parser.destroy().catch(() => {});
+    }
+  }
+
+  const docxResult = await mammoth.extractRawText({ buffer });
+  return (docxResult?.value || '').trim();
+}
+
+/**
+ * Split extracted document text into clean overlapping chunks suitable for vector search.
+ */
+export function chunkDocumentText(
+  rawText: string,
+  chunkSize = 1000,
+  chunkOverlap = 150
+): string[] {
+  const normalized = rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!normalized) return [];
+
+  const paragraphs = normalized
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const chunks: string[] = [];
+  let current = '';
+
+  const pushChunk = (text: string) => {
+    const trimmed = text.trim();
+    if (trimmed.length >= 10) {
+      chunks.push(trimmed);
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (para.length > chunkSize) {
+      if (current) {
+        pushChunk(current);
+        current = '';
+      }
+      let start = 0;
+      const step = Math.max(100, chunkSize - chunkOverlap);
+      while (start < para.length) {
+        const slice = para.slice(start, start + chunkSize);
+        pushChunk(slice);
+        if (start + chunkSize >= para.length) break;
+        start += step;
+      }
+      continue;
+    }
+
+    const candidate = current ? `${current}\n\n${para}` : para;
+    if (candidate.length <= chunkSize) {
+      current = candidate;
+    } else {
+      pushChunk(current);
+      const overlapTail = current.slice(-chunkOverlap).trim();
+      current = overlapTail ? `${overlapTail}\n\n${para}` : para;
+      if (current.length > chunkSize) {
+        current = para;
+      }
+    }
+  }
+
+  if (current) {
+    pushChunk(current);
+  }
+
+  return chunks;
+}
+
+/**
+ * Generate real vector embeddings for text inputs.
+ * Order of preference:
+ *  1. Existing Railway Advanced RAG embedding endpoint (POST ${baseUrl}/api/rag/embed)
+ *  2. Existing server-side Gemini embedding model (text-embedding-004) when GEMINI_API_KEY is configured
+ * Never generates random or dummy vectors.
+ */
+export async function generateRealEmbeddings(
+  texts: string[],
+  railwayConfig: { baseUrl: string; apiKey: string }
+): Promise<{ embeddings: number[][]; model: string } | null> {
+  if (texts.length === 0) return null;
+
+  // 1. Try existing Railway Advanced RAG embedding endpoint if exposed
+  if (railwayConfig.baseUrl && railwayConfig.apiKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const res = await fetch(`${railwayConfig.baseUrl}/api/rag/embed`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${railwayConfig.apiKey}`,
+        },
+        body: JSON.stringify({ texts }),
+        signal: controller.signal,
+      });
+
+      if (res.ok) {
+        const data: any = await res.json().catch(() => null);
+        if (
+          data &&
+          Array.isArray(data.embeddings) &&
+          data.embeddings.length === texts.length &&
+          Array.isArray(data.embeddings[0])
+        ) {
+          return {
+            embeddings: data.embeddings,
+            model: typeof data.model === 'string' ? data.model : 'railway-rag-embedding',
+          };
+        }
+      }
+    } catch {
+      // Railway /api/rag/embed not yet deployed; fall through to configured embedding model
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 2. Fallback to existing server-side Gemini embedding model when GEMINI_API_KEY is available
+  const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiApiKey && geminiApiKey.length > 10) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: geminiApiKey });
+      const embeddings: number[][] = [];
+      const modelName = 'text-embedding-004';
+
+      for (const text of texts) {
+        const response = await ai.models.embedContent({
+          model: modelName,
+          contents: text,
+        });
+        const values = response?.embeddings?.[0]?.values;
+        if (!Array.isArray(values) || values.length === 0) {
+          return null;
+        }
+        embeddings.push(values);
+      }
+
+      return { embeddings, model: modelName };
+    } catch (err: any) {
+      console.warn('[Role-Based RAG] Gemini embedding fallback unavailable:', err?.message || err);
+    }
+  }
+
+  return null;
+}
+
+export async function ensureRagStorageBucket(client: SupabaseClient): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  try {
+    const { data: buckets, error: listErr } = await client.storage.listBuckets();
+    if (listErr) {
+      return { ok: false, error: listErr.message };
+    }
+
+    const exists = (buckets || []).some((b) => b.id === RAG_STORAGE_BUCKET || b.name === RAG_STORAGE_BUCKET);
+    if (exists) {
+      return { ok: true };
+    }
+
+    const { error: createErr } = await client.storage.createBucket(RAG_STORAGE_BUCKET, {
+      public: false,
+      fileSizeLimit: MAX_RAG_FILE_SIZE_BYTES,
+      allowedMimeTypes: [
+        'application/pdf',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      ],
+    });
+
+    if (createErr && !createErr.message.toLowerCase().includes('already exists')) {
+      return { ok: false, error: createErr.message };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Unable to verify Supabase Storage bucket.' };
+  }
+}
+
+function isMissingRagSchemaError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('could not find the table') ||
+    msg.includes('relation "public.rag_documents" does not exist') ||
+    msg.includes('rag_documents')
+  );
+}
+
+export function formatRagSchemaHint(err: any): string {
+  if (isMissingRagSchemaError(err)) {
+    return 'Role-Based RAG database tables are not yet initialized in Supabase. Apply migration supabase/migrations/20261130000000_role_based_rag_knowledge_base.sql in Supabase SQL Editor.';
+  }
+  return err?.message || 'Unexpected Supabase database error.';
+}
+
+/**
+ * List documents with optional category & filename/title search, plus per-folder counts.
+ */
+export async function listRagDocuments(
+  client: SupabaseClient,
+  filters: { category?: RagCategory | null; search?: string }
+): Promise<{
+  success: boolean;
+  documents: RagDocumentRecord[];
+  counts: Record<RagCategory, number>;
+  schemaReady: boolean;
+  message?: string;
+}> {
+  const emptyCounts: Record<RagCategory, number> = {
+    patients: 0,
+    doctors: 0,
+    staff: 0,
+    common: 0,
+  };
+
+  try {
+    const { data: allRows, error: countErr } = await client
+      .from('rag_documents')
+      .select('category');
+
+    if (countErr) {
+      return {
+        success: false,
+        documents: [],
+        counts: emptyCounts,
+        schemaReady: !isMissingRagSchemaError(countErr),
+        message: formatRagSchemaHint(countErr),
+      };
+    }
+
+    for (const row of allRows || []) {
+      const cat = normalizeRagCategory((row as any).category);
+      if (cat) {
+        emptyCounts[cat] += 1;
+      }
+    }
+
+    let query = client
+      .from('rag_documents')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (filters.category) {
+      query = query.eq('category', filters.category);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      return {
+        success: false,
+        documents: [],
+        counts: emptyCounts,
+        schemaReady: !isMissingRagSchemaError(error),
+        message: formatRagSchemaHint(error),
+      };
+    }
+
+    let docs = (data || []) as RagDocumentRecord[];
+    const searchTerm = (filters.search || '').trim().toLowerCase();
+    if (searchTerm) {
+      docs = docs.filter(
+        (d) =>
+          d.file_name.toLowerCase().includes(searchTerm) ||
+          d.title.toLowerCase().includes(searchTerm) ||
+          (d.description || '').toLowerCase().includes(searchTerm)
+      );
+    }
+
+    return {
+      success: true,
+      documents: docs,
+      counts: emptyCounts,
+      schemaReady: true,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      documents: [],
+      counts: emptyCounts,
+      schemaReady: false,
+      message: formatRagSchemaHint(err),
+    };
+  }
+}
+
+export async function getRagDocumentById(
+  client: SupabaseClient,
+  documentId: string
+): Promise<{ success: boolean; document: RagDocumentRecord | null; message?: string }> {
+  try {
+    const { data, error } = await client
+      .from('rag_documents')
+      .select('*')
+      .eq('id', documentId)
+      .maybeSingle();
+
+    if (error) {
+      return { success: false, document: null, message: formatRagSchemaHint(error) };
+    }
+
+    return { success: true, document: (data as RagDocumentRecord) || null };
+  } catch (err: any) {
+    return { success: false, document: null, message: formatRagSchemaHint(err) };
+  }
+}
+
+async function processBufferIntoChunksAndEmbeddings(
+  client: SupabaseClient,
+  doc: RagDocumentRecord,
+  buffer: Buffer,
+  railwayConfig: { baseUrl: string; apiKey: string }
+): Promise<{ success: boolean; document: RagDocumentRecord; message: string }> {
+  try {
+    // Step 2: Extract document text
+    const extractedText = await extractDocumentText(buffer, doc.file_type);
+    if (!extractedText || extractedText.length < 15) {
+      throw new Error(
+        `No readable text could be extracted from ${doc.file_name}. Scanned image-only PDFs require OCR before indexing.`
+      );
+    }
+
+    // Step 3: Split into overlapping semantic chunks
+    const chunks = chunkDocumentText(extractedText, 1000, 150);
+    if (chunks.length === 0) {
+      throw new Error('Document did not produce any indexable text chunks.');
+    }
+
+    // Step 4: Generate real embeddings (Railway embedding endpoint or configured Gemini model)
+    const embeddingResult = await generateRealEmbeddings(chunks, railwayConfig);
+    if (!embeddingResult) {
+      throw new Error(
+        'Embedding generation service unavailable. Expose POST /api/rag/embed on the Railway Advanced RAG API or configure GEMINI_API_KEY on the MediAI server, then click Reprocess.'
+      );
+    }
+
+    // Step 5 & 6: Replace chunks & embeddings in Supabase PostgreSQL with category + document_id metadata
+    const { error: clearErr } = await client
+      .from('rag_document_chunks')
+      .delete()
+      .eq('document_id', doc.id);
+
+    if (clearErr) {
+      throw new Error(`Failed clearing prior chunks: ${clearErr.message}`);
+    }
+
+    const chunkRows = chunks.map((content, idx) => ({
+      document_id: doc.id,
+      category: doc.category,
+      chunk_index: idx,
+      content,
+      metadata: {
+        document_id: doc.id,
+        category: doc.category,
+        title: doc.title,
+        file_name: doc.file_name,
+        file_type: doc.file_type,
+        chunk_index: idx,
+        total_chunks: chunks.length,
+      },
+      embedding: `[${embeddingResult.embeddings[idx].join(',')}]`,
+    }));
+
+    // Insert chunks in batches of 50 to avoid payload limits
+    for (let i = 0; i < chunkRows.length; i += 50) {
+      const batch = chunkRows.slice(i, i + 50);
+      const { error: insertErr } = await client.from('rag_document_chunks').insert(batch);
+      if (insertErr) {
+        throw new Error(`Failed storing vector chunks: ${insertErr.message}`);
+      }
+    }
+
+    // Step 7: Mark document Active ONLY after successful processing & chunk persistence
+    const nowIso = new Date().toISOString();
+    const { data: updatedDoc, error: updateErr } = await client
+      .from('rag_documents')
+      .update({
+        processing_status: 'Active',
+        chunk_count: chunkRows.length,
+        embedding_model: embeddingResult.model,
+        error_message: null,
+        processed_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('id', doc.id)
+      .select('*')
+      .single();
+
+    if (updateErr) {
+      throw new Error(`Failed marking document Active: ${updateErr.message}`);
+    }
+
+    return {
+      success: true,
+      document: updatedDoc as RagDocumentRecord,
+      message: `Document processed and marked Active (${chunkRows.length} vector chunks indexed in ${doc.category}).`,
+    };
+  } catch (err: any) {
+    const errorMsg = err?.message || 'Document processing failed.';
+    const nowIso = new Date().toISOString();
+    const { data: failedDoc } = await client
+      .from('rag_documents')
+      .update({
+        processing_status: 'Failed',
+        error_message: errorMsg,
+        updated_at: nowIso,
+      })
+      .eq('id', doc.id)
+      .select('*')
+      .maybeSingle();
+
+    return {
+      success: false,
+      document: (failedDoc as RagDocumentRecord) || {
+        ...doc,
+        processing_status: 'Failed',
+        error_message: errorMsg,
+        updated_at: nowIso,
+      },
+      message: errorMsg,
+    };
+  }
+}
+
+/**
+ * Full Admin Document Upload & Processing Pipeline:
+ * 1. Validate PDF/DOCX + magic bytes
+ * 2. Store original file in Supabase Storage (rag-documents/<category>/...)
+ * 3. Create rag_documents record (Processing)
+ * 4. Extract text -> Chunk -> Embed -> Persist in rag_document_chunks -> Mark Active (or Failed)
+ */
+export async function uploadAndProcessRagDocument(
+  client: SupabaseClient,
+  params: {
+    title: string;
+    description: string;
+    category: RagCategory;
+    file: {
+      originalname: string;
+      mimetype: string;
+      size: number;
+      buffer: Buffer;
+    };
+    uploadedById: string | null;
+    uploadedByName: string;
+    railwayConfig: { baseUrl: string; apiKey: string };
+  }
+): Promise<{
+  success: boolean;
+  statusCode: number;
+  document?: RagDocumentRecord;
+  message: string;
+}> {
+  const title = params.title.trim();
+  const description = params.description.trim();
+
+  if (!title || title.length > 160) {
+    return {
+      success: false,
+      statusCode: 400,
+      message: 'Document title is required and must be 160 characters or fewer.',
+    };
+  }
+
+  const validation = validateUploadedRagFile(params.file);
+  if (!validation.valid || !validation.fileType || !validation.normalizedMime) {
+    return {
+      success: false,
+      statusCode: 400,
+      message: validation.error || 'Invalid document file.',
+    };
+  }
+
+  // Ensure private Supabase Storage bucket exists
+  const bucketCheck = await ensureRagStorageBucket(client);
+  if (!bucketCheck.ok) {
+    return {
+      success: false,
+      statusCode: 502,
+      message: `Supabase Storage initialization failed: ${bucketCheck.error}`,
+    };
+  }
+
+  const documentId = crypto.randomUUID();
+  const safeName = sanitizeStorageFileName(params.file.originalname);
+  const storagePath = `${params.category}/${documentId}_${safeName}`;
+
+  // 1. Store original file in Supabase Storage
+  const { error: uploadErr } = await client.storage
+    .from(RAG_STORAGE_BUCKET)
+    .upload(storagePath, params.file.buffer, {
+      contentType: validation.normalizedMime,
+      upsert: false,
+    });
+
+  if (uploadErr) {
+    return {
+      success: false,
+      statusCode: 502,
+      message: `Failed uploading file to Supabase Storage: ${uploadErr.message}`,
+    };
+  }
+
+  // 2. Insert document metadata row in Supabase PostgreSQL (Processing)
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const uploadedByUuid =
+    params.uploadedById && uuidRegex.test(params.uploadedById) ? params.uploadedById : null;
+
+  const { data: insertedDoc, error: insertErr } = await client
+    .from('rag_documents')
+    .insert({
+      id: documentId,
+      title,
+      description,
+      category: params.category,
+      file_name: params.file.originalname,
+      file_type: validation.fileType,
+      mime_type: validation.normalizedMime,
+      file_size_bytes: params.file.size,
+      storage_bucket: RAG_STORAGE_BUCKET,
+      storage_path: storagePath,
+      processing_status: 'Processing',
+      chunk_count: 0,
+      uploaded_by: uploadedByUuid,
+      uploaded_by_name: params.uploadedByName,
+    })
+    .select('*')
+    .single();
+
+  if (insertErr || !insertedDoc) {
+    // Roll back uploaded storage blob if DB insert failed
+    await client.storage.from(RAG_STORAGE_BUCKET).remove([storagePath]).catch(() => {});
+    return {
+      success: false,
+      statusCode: isMissingRagSchemaError(insertErr) ? 503 : 500,
+      message: formatRagSchemaHint(insertErr),
+    };
+  }
+
+  // 3-7. Extract text, chunk, generate embeddings, store chunks, mark Active or Failed
+  const processed = await processBufferIntoChunksAndEmbeddings(
+    client,
+    insertedDoc as RagDocumentRecord,
+    params.file.buffer,
+    params.railwayConfig
+  );
+
+  return {
+    success: processed.success,
+    statusCode: processed.success ? 201 : 200,
+    document: processed.document,
+    message: processed.message,
+  };
+}
+
+/**
+ * Reprocess an existing document from Supabase Storage (re-extract, re-chunk, re-embed).
+ */
+export async function reprocessRagDocument(
+  client: SupabaseClient,
+  documentId: string,
+  railwayConfig: { baseUrl: string; apiKey: string }
+): Promise<{
+  success: boolean;
+  statusCode: number;
+  document?: RagDocumentRecord;
+  message: string;
+}> {
+  const existing = await getRagDocumentById(client, documentId);
+  if (!existing.success) {
+    return { success: false, statusCode: 500, message: existing.message || 'Lookup failed.' };
+  }
+  if (!existing.document) {
+    return { success: false, statusCode: 404, message: 'Document not found.' };
+  }
+
+  const doc = existing.document;
+
+  await client
+    .from('rag_documents')
+    .update({
+      processing_status: 'Processing',
+      error_message: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', doc.id);
+
+  const { data: blob, error: downloadErr } = await client.storage
+    .from(doc.storage_bucket || RAG_STORAGE_BUCKET)
+    .download(doc.storage_path);
+
+  if (downloadErr || !blob) {
+    const errMsg = `Unable to download original file from Supabase Storage: ${downloadErr?.message || 'File missing'}`;
+    const { data: failedDoc } = await client
+      .from('rag_documents')
+      .update({
+        processing_status: 'Failed',
+        error_message: errMsg,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', doc.id)
+      .select('*')
+      .maybeSingle();
+
+    return {
+      success: false,
+      statusCode: 502,
+      document: (failedDoc as RagDocumentRecord) || doc,
+      message: errMsg,
+    };
+  }
+
+  const arrayBuffer = await blob.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+
+  const processed = await processBufferIntoChunksAndEmbeddings(
+    client,
+    doc,
+    buffer,
+    railwayConfig
+  );
+
+  return {
+    success: processed.success,
+    statusCode: 200,
+    document: processed.document,
+    message: processed.message,
+  };
+}
+
+/**
+ * Delete a document, its associated vector chunks, and its Supabase Storage object.
+ */
+export async function deleteRagDocument(
+  client: SupabaseClient,
+  documentId: string
+): Promise<{ success: boolean; statusCode: number; message: string }> {
+  const existing = await getRagDocumentById(client, documentId);
+  if (!existing.success) {
+    return { success: false, statusCode: 500, message: existing.message || 'Lookup failed.' };
+  }
+  if (!existing.document) {
+    return { success: false, statusCode: 404, message: 'Document not found.' };
+  }
+
+  const doc = existing.document;
+
+  // 1. Delete associated vector chunks explicitly (in addition to ON DELETE CASCADE)
+  const { error: chunkDelErr } = await client
+    .from('rag_document_chunks')
+    .delete()
+    .eq('document_id', doc.id);
+
+  if (chunkDelErr) {
+    return {
+      success: false,
+      statusCode: 500,
+      message: `Failed deleting document vector chunks: ${chunkDelErr.message}`,
+    };
+  }
+
+  // 2. Delete original binary from Supabase Storage
+  if (doc.storage_path) {
+    const { error: storageErr } = await client.storage
+      .from(doc.storage_bucket || RAG_STORAGE_BUCKET)
+      .remove([doc.storage_path]);
+    if (storageErr) {
+      console.warn('[Role-Based RAG] Storage deletion notice:', storageErr.message);
+    }
+  }
+
+  // 3. Delete document registry row
+  const { error: docDelErr } = await client
+    .from('rag_documents')
+    .delete()
+    .eq('id', doc.id);
+
+  if (docDelErr) {
+    return {
+      success: false,
+      statusCode: 500,
+      message: `Failed deleting document record: ${docDelErr.message}`,
+    };
+  }
+
+  return {
+    success: true,
+    statusCode: 200,
+    message: `"${doc.title}" and all associated vector chunks were deleted.`,
+  };
+}
+
+/**
+ * Role-Filtered Retrieval Engine:
+ * Queries Supabase pgvector (match_rag_documents) or role-filtered FTS (search_rag_documents_by_role)
+ * strictly restricted to `allowedCategories` and `Active` documents BEFORE results are returned.
+ */
+export async function retrieveAuthorizedRagChunks(
+  client: SupabaseClient | null,
+  question: string,
+  allowedCategories: RagCategory[],
+  railwayConfig: { baseUrl: string; apiKey: string },
+  matchCount = 5
+): Promise<RetrievedRagChunk[]> {
+  if (!client || allowedCategories.length === 0 || !question.trim()) {
+    return [];
+  }
+
+  try {
+    // 1. Attempt pgvector cosine similarity search filtered strictly by allowedCategories
+    const queryEmb = await generateRealEmbeddings([question], railwayConfig);
+    if (queryEmb && queryEmb.embeddings[0]) {
+      const { data: vecMatches, error: vecErr } = await client.rpc('match_rag_documents', {
+        query_embedding: `[${queryEmb.embeddings[0].join(',')}]`,
+        allowed_categories: allowedCategories,
+        match_count: matchCount,
+        match_threshold: 0.2,
+      });
+
+      if (!vecErr && Array.isArray(vecMatches) && vecMatches.length > 0) {
+        return filterChunksByAuthorizedCategories(
+          vecMatches as RetrievedRagChunk[],
+          allowedCategories
+        );
+      }
+    }
+
+    // 2. Role-filtered full-text search fallback (still strictly enforced by allowed_categories + Active)
+    const { data: ftsMatches, error: ftsErr } = await client.rpc('search_rag_documents_by_role', {
+      query_text: question,
+      allowed_categories: allowedCategories,
+      match_count: matchCount,
+    });
+
+    if (!ftsErr && Array.isArray(ftsMatches) && ftsMatches.length > 0) {
+      const normalized = ftsMatches.map((row: any) => ({
+        chunk_id: row.chunk_id,
+        document_id: row.document_id,
+        category: row.category as RagCategory,
+        title: row.title,
+        file_name: row.file_name,
+        chunk_index: row.chunk_index,
+        content: row.content,
+        metadata: row.metadata || {},
+        similarity: Number(row.rank || 0),
+      }));
+      return filterChunksByAuthorizedCategories(normalized, allowedCategories);
+    }
+  } catch (err: any) {
+    console.warn('[Role-Based RAG] Role-filtered retrieval check notice:', err?.message || err);
+  }
+
+  return [];
+}

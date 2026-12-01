@@ -8,6 +8,19 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import multer from 'multer';
+import {
+  RAG_STORAGE_BUCKET,
+  MAX_RAG_FILE_SIZE_BYTES,
+  resolveAuthorizedRagCategories,
+  normalizeRagCategory,
+  listRagDocuments,
+  getRagDocumentById,
+  uploadAndProcessRagDocument,
+  reprocessRagDocument,
+  deleteRagDocument,
+  retrieveAuthorizedRagChunks,
+} from './src/server/roleBasedRag';
 import {
   PatientProfile,
   DoctorInfo,
@@ -7374,7 +7387,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   }
 
   const sessionId = normalizeRagSessionId(req.body?.session_id ?? req.body?.sessionId);
-  const { chatEndpoint, apiKey } = getRailwayRagConfig();
+  const { baseUrl, chatEndpoint, apiKey } = getRailwayRagConfig();
 
   if (!apiKey) {
     return res.status(502).json({
@@ -7385,8 +7398,20 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  // Preserve authenticated MediAI user role context server-side (never sent as user JWT to Railway)
+  // Strictly resolve authenticated user role on the server — NEVER trust req.body.role or req.body.allowed_categories
   const userContext = await resolveOptionalMediAiUserRole(req);
+  const verifiedRole = userContext.authenticated ? userContext.role : null;
+  const allowedCategories = resolveAuthorizedRagCategories(verifiedRole);
+
+  // Retrieve authorized role-filtered document chunks from Supabase pgvector / FTS (Active documents only)
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+  const authorizedChunks = await retrieveAuthorizedRagChunks(
+    supabaseAdmin,
+    question,
+    allowedCategories,
+    { baseUrl, apiKey },
+    5
+  );
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -7404,6 +7429,8 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       body: JSON.stringify({
         question,
         session_id: sessionId,
+        role: verifiedRole || 'guest',
+        allowed_categories: allowedCategories,
       }),
       signal: controller.signal,
     });
@@ -7462,13 +7489,33 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       });
     }
 
+    // Only surface sources belonging to authorized categories
+    const allowedSet = new Set<string>(allowedCategories);
+    const railwaySources = Array.isArray(payload.sources)
+      ? payload.sources.filter(
+          (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
+        )
+      : [];
+
+    const mappedRoleSources =
+      railwaySources.length > 0
+        ? railwaySources
+        : authorizedChunks.slice(0, 3).map((chunk) => ({
+            source: chunk.file_name,
+            title: chunk.title,
+            section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
+            chunkId: chunk.chunk_id,
+            score: Number(chunk.similarity.toFixed(3)),
+          }));
+
     return res.json({
       success: true,
       reply: payload.answer,
       sessionId: typeof payload.session_id === 'string' ? payload.session_id : sessionId,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      ...(Array.isArray(payload.sources) ? { sources: payload.sources } : {}),
-      ...(userContext.authenticated && userContext.role ? { userRole: userContext.role } : {}),
+      ...(mappedRoleSources.length > 0 ? { sources: mappedRoleSources } : {}),
+      ...(verifiedRole ? { userRole: verifiedRole } : {}),
+      authorizedCategories: allowedCategories,
       isConfigured: true,
     });
   } catch (err: any) {
@@ -7490,6 +7537,279 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     clearTimeout(timeoutId);
   }
 });
+
+// ============================================================================
+// 24. ADMIN-ONLY ROLE-BASED RAG DOCUMENT MANAGEMENT API
+//     Strictly restricted to verified Admin users via authenticateToken + requireAdminRole
+// ============================================================================
+
+const ragUploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_RAG_FILE_SIZE_BYTES,
+    files: 1,
+  },
+});
+
+const RAG_DOC_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+app.get(
+  '/api/admin/rag/documents',
+  authenticateToken,
+  requireAdminRole,
+  async (req: Request, res: Response) => {
+    const client = getSupabaseAdmin();
+    if (!isDatabaseConnected || !client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase PostgreSQL database is not connected.',
+      });
+    }
+
+    const rawCategory = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const category = rawCategory ? normalizeRagCategory(rawCategory) : null;
+    if (rawCategory && !category) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid category. Allowed categories: patients, doctors, staff, common.',
+      });
+    }
+
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const result = await listRagDocuments(client, { category, search });
+
+    if (!result.success) {
+      return res.status(result.schemaReady ? 500 : 503).json({
+        success: false,
+        documents: [],
+        counts: result.counts,
+        schemaReady: result.schemaReady,
+        message: result.message,
+      });
+    }
+
+    return res.json({
+      success: true,
+      documents: result.documents,
+      counts: result.counts,
+      schemaReady: true,
+    });
+  }
+);
+
+app.get(
+  '/api/admin/rag/documents/:id',
+  authenticateToken,
+  requireAdminRole,
+  async (req: Request, res: Response) => {
+    const documentId = String(req.params.id || '').trim();
+    if (!RAG_DOC_UUID_REGEX.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format.',
+      });
+    }
+
+    const client = getSupabaseAdmin();
+    if (!isDatabaseConnected || !client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase PostgreSQL database is not connected.',
+      });
+    }
+
+    const result = await getRagDocumentById(client, documentId);
+    if (!result.success) {
+      return res.status(500).json({ success: false, message: result.message });
+    }
+    if (!result.document) {
+      return res.status(404).json({ success: false, message: 'Document not found.' });
+    }
+
+    return res.json({
+      success: true,
+      document: result.document,
+    });
+  }
+);
+
+app.get(
+  '/api/admin/rag/documents/:id/preview-url',
+  authenticateToken,
+  requireAdminRole,
+  async (req: Request, res: Response) => {
+    const documentId = String(req.params.id || '').trim();
+    if (!RAG_DOC_UUID_REGEX.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format.',
+      });
+    }
+
+    const client = getSupabaseAdmin();
+    if (!isDatabaseConnected || !client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase PostgreSQL database is not connected.',
+      });
+    }
+
+    const lookup = await getRagDocumentById(client, documentId);
+    if (!lookup.success || !lookup.document) {
+      return res.status(lookup.document ? 500 : 404).json({
+        success: false,
+        message: lookup.message || 'Document not found.',
+      });
+    }
+
+    const { data, error } = await client.storage
+      .from(lookup.document.storage_bucket || RAG_STORAGE_BUCKET)
+      .createSignedUrl(lookup.document.storage_path, 60);
+
+    if (error || !data?.signedUrl) {
+      return res.status(502).json({
+        success: false,
+        message: error?.message || 'Unable to generate temporary document preview URL.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      signedUrl: data.signedUrl,
+      expiresInSeconds: 60,
+    });
+  }
+);
+
+app.post(
+  '/api/admin/rag/documents/upload',
+  authenticateToken,
+  requireAdminRole,
+  (req: Request, res: Response, next: NextFunction) => {
+    ragUploadMiddleware.single('file')(req, res, (err: any) => {
+      if (err) {
+        const msg =
+          err.code === 'LIMIT_FILE_SIZE'
+            ? 'Uploaded file exceeds the 25 MB limit.'
+            : err.message || 'Invalid multipart upload request.';
+        return res.status(400).json({ success: false, message: msg });
+      }
+      next();
+    });
+  },
+  async (req: Request, res: Response) => {
+    const client = getSupabaseAdmin();
+    if (!isDatabaseConnected || !client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase PostgreSQL database is not connected.',
+      });
+    }
+
+    const file = (req as any).file as
+      | { originalname: string; mimetype: string; size: number; buffer: Buffer }
+      | undefined;
+
+    if (!file) {
+      return res.status(400).json({
+        success: false,
+        message: 'A PDF or DOCX file is required under field "file".',
+      });
+    }
+
+    const category = normalizeRagCategory(req.body?.category);
+    if (!category) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid category required: patients, doctors, staff, or common.',
+      });
+    }
+
+    const title = typeof req.body?.title === 'string' ? req.body.title : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description : '';
+    const appUser = (req as any).appUser;
+    const authUser = (req as any).authUser;
+    const { baseUrl, apiKey } = getRailwayRagConfig();
+
+    const outcome = await uploadAndProcessRagDocument(client, {
+      title,
+      description,
+      category,
+      file,
+      uploadedById: authUser?.id || appUser?.id || null,
+      uploadedByName: appUser?.full_name || appUser?.email || 'Hospital Administrator',
+      railwayConfig: { baseUrl, apiKey },
+    });
+
+    return res.status(outcome.statusCode).json({
+      success: outcome.success,
+      document: outcome.document,
+      message: outcome.message,
+    });
+  }
+);
+
+app.post(
+  '/api/admin/rag/documents/:id/reprocess',
+  authenticateToken,
+  requireAdminRole,
+  async (req: Request, res: Response) => {
+    const documentId = String(req.params.id || '').trim();
+    if (!RAG_DOC_UUID_REGEX.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format.',
+      });
+    }
+
+    const client = getSupabaseAdmin();
+    if (!isDatabaseConnected || !client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase PostgreSQL database is not connected.',
+      });
+    }
+
+    const { baseUrl, apiKey } = getRailwayRagConfig();
+    const outcome = await reprocessRagDocument(client, documentId, { baseUrl, apiKey });
+
+    return res.status(outcome.statusCode).json({
+      success: outcome.success,
+      document: outcome.document,
+      message: outcome.message,
+    });
+  }
+);
+
+app.delete(
+  '/api/admin/rag/documents/:id',
+  authenticateToken,
+  requireAdminRole,
+  async (req: Request, res: Response) => {
+    const documentId = String(req.params.id || '').trim();
+    if (!RAG_DOC_UUID_REGEX.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format.',
+      });
+    }
+
+    const client = getSupabaseAdmin();
+    if (!isDatabaseConnected || !client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase PostgreSQL database is not connected.',
+      });
+    }
+
+    const outcome = await deleteRagDocument(client, documentId);
+    return res.status(outcome.statusCode).json({
+      success: outcome.success,
+      message: outcome.message,
+    });
+  }
+);
 
 app.delete('/api/ai/session/:sessionId', async (req: Request, res: Response) => {
   if (!isValidRagSessionIdParam(req.params.sessionId)) {

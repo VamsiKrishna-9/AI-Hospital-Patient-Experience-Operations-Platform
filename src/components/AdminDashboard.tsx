@@ -38,9 +38,13 @@ import {
   AlertTriangle,
   Grid,
   List,
+  FolderOpen,
+  Menu,
+  X,
 } from 'lucide-react';
 import { AuthUser, HospitalRole } from '../types/auth';
 import { AiHospitalAssistantLauncher } from './AiHospitalAssistantLauncher';
+import { KnowledgeBaseManager } from './KnowledgeBaseManager';
 import {
   adminService,
   AdminUserRecord,
@@ -322,7 +326,9 @@ const AppointmentStatusPieChart: React.FC<AppointmentStatusPieChartProps> = ({
 };
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }) => {
-  const [activeTab, setActiveTab] = useState<'metrics' | 'departments' | 'roster' | 'users' | 'feedback'>('metrics');
+  const isAdminUser = (user?.role || '').toLowerCase() === 'admin';
+  const [activeTab, setActiveTab] = useState<'metrics' | 'departments' | 'roster' | 'users' | 'feedback' | 'knowledge-base'>('metrics');
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [metrics, setMetrics] = useState<ExecutiveMetrics | null>(null);
   const [departments, setDepartments] = useState<DepartmentCapacity[]>([]);
   const [roster, setRoster] = useState<StaffMember[]>([]);
@@ -710,13 +716,75 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
     return matchesSearch && matchesRole && matchesDept && matchesShift && matchesStatus;
   });
 
+  const adminSidebarItems: Array<{
+    id: 'metrics' | 'departments' | 'roster' | 'users' | 'feedback' | 'knowledge-base';
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    {
+      id: 'metrics',
+      label: 'Executive Metrics',
+      icon: <BarChart3 size={16} />,
+    },
+    {
+      id: 'departments',
+      label: 'Department Capacities',
+      icon: <Building2 size={16} />,
+      count: departments.length,
+    },
+    {
+      id: 'roster',
+      label: 'Staff Roster',
+      icon: <Users size={16} />,
+      count: rosterData?.summary.totalWorkforce ?? roster.length,
+    },
+    {
+      id: 'users',
+      label: 'User Governance',
+      icon: <UserCheck size={16} />,
+      count: usersList.length,
+    },
+    {
+      id: 'feedback',
+      label: 'Patient Feedback',
+      icon: <Star size={16} />,
+      count: feedback.length,
+    },
+    ...(isAdminUser
+      ? [
+          {
+            id: 'knowledge-base' as const,
+            label: 'Knowledge Base (RAG)',
+            icon: <FolderOpen size={16} />,
+          },
+        ]
+      : []),
+  ];
+
+  const handleSelectAdminTab = (
+    tabId: 'metrics' | 'departments' | 'roster' | 'users' | 'feedback' | 'knowledge-base'
+  ) => {
+    if (tabId === 'knowledge-base' && !isAdminUser) return;
+    setActiveTab(tabId);
+    setIsMobileSidebarOpen(false);
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-teal-500/30 selection:text-teal-200">
-      {/* Top Bar Contract: 3 zones */}
+      {/* Top Bar */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur-md sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3 sm:gap-4 lg:gap-6 min-w-0">
-          {/* Zone 1: Brand Wordmark */}
+        <div className="w-full px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3 sm:gap-4 lg:gap-6 min-w-0">
+          {/* Zone 1: Mobile Menu Trigger + Brand Wordmark */}
           <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsMobileSidebarOpen((prev) => !prev)}
+              aria-label={isMobileSidebarOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xl border border-slate-800 bg-slate-950/70 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {isMobileSidebarOpen ? <X size={18} /> : <Menu size={18} />}
+            </button>
             <div className="w-9 h-9 rounded-xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-teal-400">
               <ShieldCheck size={18} />
             </div>
@@ -730,62 +798,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
             </div>
           </div>
 
-          {/* Zone 2: Navigation Links / Workspace Tabs */}
-          <nav className="hidden md:flex items-center gap-1 bg-slate-950/60 p-1 rounded-xl border border-slate-800/80 shrink min-w-0 overflow-x-auto">
-            <button
-              onClick={() => setActiveTab('metrics')}
-              className={`px-2.5 lg:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'metrics'
-                  ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Executive Metrics
-            </button>
-            <button
-              onClick={() => setActiveTab('departments')}
-              className={`px-2.5 lg:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'departments'
-                  ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Department Capacities ({departments.length})
-            </button>
-            <button
-              onClick={() => setActiveTab('roster')}
-              className={`px-2.5 lg:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'roster'
-                  ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Staff Roster ({rosterData?.summary.totalWorkforce ?? roster.length})
-            </button>
-            <button
-              onClick={() => setActiveTab('users')}
-              className={`px-2.5 lg:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
-                activeTab === 'users'
-                  ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <UserCheck size={13} />
-              <span>User Governance ({usersList.length})</span>
-            </button>
-            <button
-              onClick={() => setActiveTab('feedback')}
-              className={`px-2.5 lg:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'feedback'
-                  ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Patient Feedback ({feedback.length})
-            </button>
-          </nav>
-
-          {/* Zone 3: Primary Action & Profile */}
+          {/* Zone 2: Primary Action & Profile */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <button
               onClick={() => setIsBroadcastModalOpen(true)}
@@ -819,9 +832,93 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
         </div>
       </header>
 
-      {/* Main Admin Viewport */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+      {/* Mobile Sidebar Drawer */}
+      {isMobileSidebarOpen && (
+        <div className="fixed inset-0 z-40 lg:hidden">
+          <div
+            className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs"
+            onClick={() => setIsMobileSidebarOpen(false)}
+          />
+          <aside className="fixed inset-y-0 left-0 w-72 max-w-[85vw] bg-slate-900 border-r border-slate-800 p-4 pt-20 flex flex-col gap-1.5 shadow-2xl z-50 overflow-y-auto">
+            <div className="px-3 pb-2 text-[11px] font-semibold text-slate-400">
+              Admin Workspace
+            </div>
+            {adminSidebarItems.map((item) => {
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectAdminTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    isActive
+                      ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800/70 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <span className={isActive ? 'text-teal-300 shrink-0' : 'text-slate-400 shrink-0'}>
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {typeof item.count === 'number' && (
+                    <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </aside>
+        </div>
+      )}
+
+      {/* Workspace Body: Desktop Sidebar + Main Viewport */}
+      <div className="flex-1 flex min-w-0">
+        {/* Desktop Admin Sidebar */}
+        <aside
+          aria-label="Admin Dashboard Navigation"
+          className="hidden lg:flex lg:flex-col w-64 shrink-0 border-r border-slate-800 bg-slate-900/60 p-4 sticky top-16 h-[calc(100vh-4rem)] overflow-y-auto"
+        >
+          <div className="px-3 pb-2.5 text-[11px] font-semibold text-slate-400">
+            Admin Workspace
+          </div>
+          <nav className="flex flex-col gap-1.5">
+            {adminSidebarItems.map((item) => {
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectAdminTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    isActive
+                      ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30 shadow-xs'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <span className={isActive ? 'text-teal-300 shrink-0' : 'text-slate-400 shrink-0'}>
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {typeof item.count === 'number' && (
+                    <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
+
+        {/* Main Admin Viewport */}
+        <main className="flex-1 min-w-0 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         {/* Prominent Shared Date Control Bar (Phase 1 Date-Filtered Admin Dashboard) */}
+        {activeTab !== 'knowledge-base' && (
         <section className="p-4 sm:p-5 rounded-2xl bg-slate-900/80 border border-slate-800 shadow-lg backdrop-blur-md">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
             {/* Title & Timezone Indicator */}
@@ -1157,9 +1254,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
             </div>
           </div>
         </section>
+        )}
 
         {/* Date Error Banner */}
-        {dateStatsError && (
+        {activeTab !== 'knowledge-base' && dateStatsError && (
           <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-500/30 flex items-center justify-between gap-3 text-xs text-rose-200">
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
@@ -1200,7 +1298,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
         )}
 
         {/* Empty Records Notice Banner */}
-        {!isLoadingDateStats && dateStats && !dateStats.meta.hasData && (
+        {activeTab !== 'knowledge-base' && !isLoadingDateStats && dateStats && !dateStats.meta.hasData && (
           <div className="p-4 rounded-xl bg-slate-900/60 border border-amber-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2.5 text-amber-200">
               <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -3312,7 +3410,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
             )}
           </div>
         )}
-      </main>
+
+        {/* Tab 6: Admin-Only Knowledge Base (RAG) Document Management */}
+        {activeTab === 'knowledge-base' && isAdminUser && (
+          <KnowledgeBaseManager user={user} />
+        )}
+        </main>
+      </div>
 
       {/* Broadcast Announcement Modal */}
       {isBroadcastModalOpen && (
