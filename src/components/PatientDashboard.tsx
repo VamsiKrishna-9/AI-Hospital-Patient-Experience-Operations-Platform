@@ -49,8 +49,7 @@ import { patientService } from '../services/patientService';
 import { authService } from '../services/authService';
 import { HospitalRole, AuthUser } from '../types/auth';
 import { AppointmentBookingWizard } from './AppointmentBookingWizard';
-import { AiHospitalAssistant } from './AiHospitalAssistant';
-import { AiHospitalAssistantLauncher } from './AiHospitalAssistantLauncher';
+import { PatientAiAssistant, PatientAiAssistantLauncher } from './chatbots/PatientAiAssistant';
 import { AiHospitalAssistantLogo } from './AiHospitalAssistantLogo';
 import { aiChatService } from '../services/aiChatService';
 
@@ -1143,13 +1142,13 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1">
                   <div>
                     <h2 className="text-base sm:text-lg font-bold text-[#172B4D] flex items-center gap-2">
-                      <span>AI Hospital Assistant Workspace</span>
+                      <span>Patient AI Assistant Workspace</span>
                       <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-teal-100 text-teal-800 border border-teal-200">
-                        Dedicated View
+                        Patient Portal AI
                       </span>
                     </h2>
                     <p className="text-xs text-[#526581]">
-                      Your 24/7 intelligent healthcare companion for clinic operations, scheduling, and verified hospital directories.
+                      Your dedicated 24/7 patient healthcare companion for appointments, prescriptions, lab reports, and hospital guidance.
                     </p>
                   </div>
                   <button
@@ -1161,7 +1160,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                   </button>
                 </div>
 
-                <AiHospitalAssistant
+                <PatientAiAssistant
                   user={user}
                   mode="fullpage"
                   onOpenBookingWizard={() => setIsBookingOpen(true)}
@@ -1546,6 +1545,15 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
             </div>
           </div>
         </div>
+      )}
+
+      {/* Floating Patient AI Assistant Launcher when browsing other patient tabs */}
+      {chatbotEnabled && activeTab !== 'ai-assistant' && (
+        <PatientAiAssistantLauncher
+          user={user}
+          onOpenBookingWizard={() => setIsBookingOpen(true)}
+          onNavigateTab={(tab) => setActiveTab(tab as any)}
+        />
       )}
     </div>
   );

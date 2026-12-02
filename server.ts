@@ -20,7 +20,28 @@ import {
   reprocessRagDocument,
   deleteRagDocument,
   retrieveAuthorizedRagChunks,
+  isUnhelpfulRagAnswer,
+  resolveFocusedRagCategoryFallbacks,
+  type RagCategory,
+  type RetrievedRagChunk,
 } from './src/server/roleBasedRag';
+import {
+  classifyChatIntent,
+  executeLiveHospitalQueries,
+  combineHybridResponses,
+  VerifiedChatUserContext,
+} from './src/server/hybridRagQuery';
+import {
+  generateUniqueRoleSessionId,
+  listUserConversations,
+  createUserConversation,
+  verifyConversationOwnership,
+  getUserConversationWithMessages,
+  appendConversationTurn,
+  deleteUserConversation,
+  isSessionOwnedByAnotherUser,
+  type StoredConversation,
+} from './src/server/aiConversations';
 import {
   PatientProfile,
   DoctorInfo,
@@ -7303,18 +7324,21 @@ function normalizeHospitalRole(raw: unknown): HospitalRole | null {
   ) {
     return normalized;
   }
+  if (normalized === 'administrator' || normalized === 'super_admin') {
+    return 'admin';
+  }
+  if (normalized === 'nurse') {
+    return 'staff';
+  }
   return null;
 }
 
 /**
- * Optionally resolves authenticated MediAI user role from the caller's Bearer JWT
+ * Optionally resolves authenticated MediAI user identity and role from the caller's Bearer JWT
  * without blocking unauthenticated visitors on the login screen.
  * The caller's Supabase JWT is never forwarded to the external Railway service.
  */
-async function resolveOptionalMediAiUserRole(req: Request): Promise<{
-  authenticated: boolean;
-  role: HospitalRole | null;
-}> {
+async function resolveOptionalMediAiUserContext(req: Request): Promise<VerifiedChatUserContext> {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return { authenticated: false, role: null };
@@ -7326,15 +7350,30 @@ async function resolveOptionalMediAiUserRole(req: Request): Promise<{
   }
 
   if (token.startsWith('mediai_') || token.startsWith('demo-')) {
-    try {
-      if (token.startsWith('mediai_')) {
-        const payloadPart = token.replace(/^mediai_[a-z0-9_]*_/, '');
-        const decoded = JSON.parse(Buffer.from(payloadPart, 'base64').toString('utf-8'));
-        const normalizedRole = normalizeHospitalRole(decoded?.role);
-        return { authenticated: true, role: normalizedRole };
+    if (!isDatabaseConnected || process.env.NODE_ENV !== 'production') {
+      try {
+        if (token.startsWith('mediai_')) {
+          const payloadPart = token.replace(/^mediai_[a-z0-9_]*_/, '');
+          const decoded = JSON.parse(Buffer.from(payloadPart, 'base64').toString('utf-8'));
+          const normalizedRole = normalizeHospitalRole(decoded?.role);
+          const previewUserId =
+            (typeof decoded?.id === 'string' && decoded.id.trim()) ||
+            (typeof decoded?.user_id === 'string' && decoded.user_id.trim()) ||
+            (typeof decoded?.sub === 'string' && decoded.sub.trim()) ||
+            (typeof decoded?.email === 'string' && decoded.email.trim().toLowerCase()) ||
+            null;
+          return {
+            authenticated: true,
+            role: normalizedRole,
+            userId: previewUserId,
+            patientId: typeof decoded?.patient_id === 'string' ? decoded.patient_id.trim() : null,
+            doctorId: typeof decoded?.doctor_id === 'string' ? decoded.doctor_id.trim() : null,
+            staffId: typeof decoded?.staff_id === 'string' ? decoded.staff_id.trim() : null,
+          };
+        }
+      } catch {
+        // Ignore malformed preview token
       }
-    } catch {
-      // Ignore malformed preview token
     }
     return { authenticated: false, role: null };
   }
@@ -7350,17 +7389,91 @@ async function resolveOptionalMediAiUserRole(req: Request): Promise<{
       error,
     } = await client.auth.getUser(token);
     if (error || !user) {
+      console.warn(
+        `[MediAI Assistant][Auth] Bearer token verification failed (reason=${error?.message || 'user_not_found'}) — falling back to unauthenticated guest context.`
+      );
       return { authenticated: false, role: null };
     }
 
-    const { data: appUser } = await client
+    let { data: appUser } = await client
       .from('app_users')
-      .select('role, is_active')
+      .select('id, email, role, is_active, patient_id, doctor_id, staff_id')
       .eq('id', user.id)
       .maybeSingle();
 
+    if (!appUser && user.email) {
+      const { data: byEmail } = await client
+        .from('app_users')
+        .select('id, email, role, is_active, patient_id, doctor_id, staff_id')
+        .eq('email', user.email.toLowerCase())
+        .maybeSingle();
+      if (byEmail) {
+        appUser = byEmail;
+      }
+    }
+
     if (appUser && appUser.is_active !== false) {
-      return { authenticated: true, role: normalizeHospitalRole(appUser.role) };
+      const role = normalizeHospitalRole(appUser.role);
+      let patientId: string | null = appUser.patient_id || null;
+      let doctorId: string | null = appUser.doctor_id || null;
+      let staffId: string | null = appUser.staff_id || null;
+      const normalizedEmail = (appUser.email || user.email || '').toLowerCase();
+
+      if (role === 'doctor' && !doctorId) {
+        const { data: docByUid } = await client
+          .from('silver_doctors')
+          .select('doctor_id')
+          .eq('user_id', user.id)
+          .maybeSingle();
+        doctorId = docByUid?.doctor_id || null;
+        if (!doctorId && normalizedEmail) {
+          const { data: docByEmail } = await client
+            .from('silver_doctors')
+            .select('doctor_id')
+            .eq('email', normalizedEmail)
+            .maybeSingle();
+          doctorId = docByEmail?.doctor_id || null;
+        }
+      } else if (role === 'patient' && !patientId) {
+        const { data: patByUid } = await client
+          .from('silver_patients')
+          .select('patient_id')
+          .eq('user_id', user.id)
+          .maybeSingle();
+        patientId = patByUid?.patient_id || null;
+        if (!patientId && normalizedEmail) {
+          const { data: patByEmail } = await client
+            .from('silver_patients')
+            .select('patient_id')
+            .eq('email', normalizedEmail)
+            .maybeSingle();
+          patientId = patByEmail?.patient_id || null;
+        }
+      } else if (role === 'staff' && !staffId) {
+        const { data: stfByUid } = await client
+          .from('silver_staff')
+          .select('staff_id')
+          .eq('user_id', user.id)
+          .maybeSingle();
+        staffId = stfByUid?.staff_id || null;
+        if (!staffId && normalizedEmail) {
+          const { data: stfByEmail } = await client
+            .from('silver_staff')
+            .select('staff_id')
+            .eq('email', normalizedEmail)
+            .maybeSingle();
+          staffId = stfByEmail?.staff_id || null;
+        }
+      }
+
+      return {
+        authenticated: true,
+        role,
+        userId: user.id,
+        patientId,
+        doctorId,
+        staffId,
+      };
     }
   } catch {
     // Non-blocking: chat remains accessible even if role lookup encounters a transient issue
@@ -7368,6 +7481,399 @@ async function resolveOptionalMediAiUserRole(req: Request): Promise<{
 
   return { authenticated: false, role: null };
 }
+
+/**
+ * Helper to query the existing Railway Advanced RAG FastAPI endpoint server-side.
+ */
+async function invokeRailwayRagChat(params: {
+  question: string;
+  sessionId: string;
+  verifiedRole: HospitalRole | null;
+  allowedCategories: ReturnType<typeof resolveAuthorizedRagCategories>;
+  chatEndpoint: string;
+  apiKey: string;
+}): Promise<{
+  ok: boolean;
+  httpStatus: number;
+  answer?: string;
+  sessionId?: string;
+  sources?: any[];
+  errorMessage?: string;
+  isConfigured?: boolean;
+}> {
+  if (!params.apiKey) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      errorMessage:
+        'Unable to authenticate with the MediAI Assistant backend. Please ensure RAG_API_KEY is configured on the server.',
+      isConfigured: false,
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), RAILWAY_RAG_TIMEOUT_MS);
+
+  try {
+    const upstreamRes = await fetch(params.chatEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        question: params.question,
+        session_id: params.sessionId,
+        role: params.verifiedRole || 'guest',
+        allowed_categories: params.allowedCategories,
+      }),
+      signal: controller.signal,
+    });
+
+    const rawBody = await upstreamRes.text();
+    let payload: any = null;
+    try {
+      payload = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      payload = null;
+    }
+
+    if (!upstreamRes.ok) {
+      if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+        return {
+          ok: false,
+          httpStatus: 502,
+          errorMessage:
+            'Unable to authenticate with the MediAI Assistant backend. Please ensure RAG_API_KEY is configured on the server.',
+          isConfigured: false,
+        };
+      }
+
+      if (upstreamRes.status === 422) {
+        const validationDetail = Array.isArray(payload?.detail)
+          ? payload.detail
+              .map((d: any) => d?.msg)
+              .filter(Boolean)
+              .join('; ')
+          : typeof payload?.detail === 'string'
+          ? payload.detail
+          : 'Invalid request parameters.';
+
+        return {
+          ok: false,
+          httpStatus: 400,
+          errorMessage: `Request validation failed: ${validationDetail}`,
+        };
+      }
+
+      const upstreamDetail =
+        typeof payload?.detail === 'string'
+          ? payload.detail
+          : typeof payload?.message === 'string'
+          ? payload.message
+          : `Assistant backend returned HTTP ${upstreamRes.status}.`;
+
+      return {
+        ok: false,
+        httpStatus: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+        errorMessage: upstreamDetail,
+      };
+    }
+
+    if (!payload || typeof payload.answer !== 'string' || !payload.answer.trim()) {
+      return {
+        ok: false,
+        httpStatus: 502,
+        errorMessage: 'Received an unexpected response format from the MediAI Assistant backend.',
+      };
+    }
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      answer: payload.answer,
+      sessionId: typeof payload.session_id === 'string' ? payload.session_id : params.sessionId,
+      sources: Array.isArray(payload.sources) ? payload.sources : [],
+    };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return {
+        ok: false,
+        httpStatus: 504,
+        errorMessage:
+          'The MediAI Assistant service took too long to respond. Please try your question again.',
+      };
+    }
+
+    console.error('[MediAI Assistant Proxy] Railway RAG connectivity error:', err?.message || err);
+    return {
+      ok: false,
+      httpStatus: 502,
+      errorMessage:
+        'Unable to connect to the MediAI Assistant service right now. Please check your connection and try again.',
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Calls Railway RAG with the full verified `allowedCategories`.
+ * If a multi-category Admin query (all 5 categories) receives an "I Don't Know" response due to
+ * top-k crowding across categories, retries with up to 2 focused category subsets strictly within
+ * `allowedCategories` while keeping the verified Admin role and Railway RAG pipeline intact.
+ */
+async function invokeRailwayRagWithMultiCategorySupport(params: {
+  question: string;
+  sessionId: string;
+  verifiedRole: HospitalRole | null;
+  allowedCategories: RagCategory[];
+  authorizedChunks: RetrievedRagChunk[];
+  chatEndpoint: string;
+  apiKey: string;
+}): Promise<{
+  outcome: Awaited<ReturnType<typeof invokeRailwayRagChat>>;
+  categoriesSentToRailway: RagCategory[];
+  focusedCategoriesUsed: RagCategory[] | null;
+}> {
+  const initialOutcome = await invokeRailwayRagChat({
+    question: params.question,
+    sessionId: params.sessionId,
+    verifiedRole: params.verifiedRole,
+    allowedCategories: params.allowedCategories,
+    chatEndpoint: params.chatEndpoint,
+    apiKey: params.apiKey,
+  });
+
+  if (
+    !initialOutcome.ok ||
+    !isUnhelpfulRagAnswer(initialOutcome.answer) ||
+    params.allowedCategories.length <= 2
+  ) {
+    return {
+      outcome: initialOutcome,
+      categoriesSentToRailway: params.allowedCategories,
+      focusedCategoriesUsed: null,
+    };
+  }
+
+  const fallbackCategorySets = resolveFocusedRagCategoryFallbacks(
+    params.question,
+    params.allowedCategories,
+    params.authorizedChunks
+  );
+
+  for (let i = 0; i < fallbackCategorySets.length; i++) {
+    const focusedCats = fallbackCategorySets[i];
+    const retrySessionId = `${params.sessionId.slice(0, 110)}-f${i + 1}`;
+    const retryOutcome = await invokeRailwayRagChat({
+      question: params.question,
+      sessionId: retrySessionId,
+      verifiedRole: params.verifiedRole,
+      allowedCategories: focusedCats,
+      chatEndpoint: params.chatEndpoint,
+      apiKey: params.apiKey,
+    });
+
+    if (retryOutcome.ok && !isUnhelpfulRagAnswer(retryOutcome.answer)) {
+      return {
+        outcome: {
+          ...retryOutcome,
+          sessionId: params.sessionId,
+        },
+        categoriesSentToRailway: params.allowedCategories,
+        focusedCategoriesUsed: focusedCats,
+      };
+    }
+  }
+
+  return {
+    outcome: initialOutcome,
+    categoriesSentToRailway: params.allowedCategories,
+    focusedCategoriesUsed: null,
+  };
+}
+
+function logSafeRagDiagnostics(params: {
+  mode: string;
+  verifiedRole: HospitalRole | null;
+  allowedCategories: RagCategory[];
+  categoriesSentToRailway: RagCategory[];
+  focusedCategoriesUsed?: RagCategory[] | null;
+  authorizedChunks: RetrievedRagChunk[];
+  railwaySources?: any[];
+}): void {
+  const returnedCategorySet = new Set<string>();
+  for (const chunk of params.authorizedChunks) {
+    if (chunk.category) returnedCategorySet.add(String(chunk.category).toLowerCase());
+  }
+  for (const src of params.railwaySources || []) {
+    if (src?.category) returnedCategorySet.add(String(src.category).toLowerCase());
+  }
+
+  console.log(
+    `[MediAI Assistant][RAG] mode=${params.mode} | verified_role=${params.verifiedRole || 'unauthenticated'} | allowed_categories=${JSON.stringify(params.allowedCategories)} | categories_sent_to_railway=${JSON.stringify(params.categoriesSentToRailway)}${params.focusedCategoriesUsed ? ` | focused_retry_categories=${JSON.stringify(params.focusedCategoriesUsed)}` : ''} | retrieved_categories=${JSON.stringify(Array.from(returnedCategorySet))} | retrieved_chunks=${params.authorizedChunks.length}`
+  );
+}
+
+app.get('/api/ai/conversations', async (req: Request, res: Response) => {
+  const userContext = await resolveOptionalMediAiUserContext(req);
+  if (!userContext.authenticated || !userContext.role || !userContext.userId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication is required to access AI conversation history.',
+    });
+  }
+
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+  const result = await listUserConversations(supabaseAdmin, {
+    userId: userContext.userId,
+    role: userContext.role,
+  });
+
+  if (!result.success) {
+    return res.status(500).json({
+      success: false,
+      message: result.error || 'Unable to load conversations.',
+    });
+  }
+
+  return res.json({
+    success: true,
+    role: userContext.role,
+    conversations: result.conversations,
+  });
+});
+
+app.post('/api/ai/conversations', async (req: Request, res: Response) => {
+  const userContext = await resolveOptionalMediAiUserContext(req);
+  if (!userContext.authenticated || !userContext.role || !userContext.userId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication is required to create an AI conversation.',
+    });
+  }
+
+  const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+  const result = await createUserConversation(
+    supabaseAdmin,
+    { userId: userContext.userId, role: userContext.role },
+    rawTitle || undefined
+  );
+
+  if (!result.success || !result.conversation) {
+    return res.status(500).json({
+      success: false,
+      message: result.error || 'Unable to create conversation.',
+    });
+  }
+
+  return res.status(201).json({
+    success: true,
+    role: userContext.role,
+    conversation: result.conversation,
+  });
+});
+
+app.get('/api/ai/conversations/:id', async (req: Request, res: Response) => {
+  const userContext = await resolveOptionalMediAiUserContext(req);
+  if (!userContext.authenticated || !userContext.role || !userContext.userId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication is required to view a conversation.',
+    });
+  }
+
+  const conversationId = String(req.params.id || '').trim();
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+  const result = await getUserConversationWithMessages(supabaseAdmin, conversationId, {
+    userId: userContext.userId,
+    role: userContext.role,
+  });
+
+  if (result.status === 'forbidden') {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied. This conversation belongs to another account or role.',
+    });
+  }
+  if (result.status === 'not_found') {
+    return res.status(404).json({
+      success: false,
+      message: 'Conversation not found.',
+    });
+  }
+  if (result.status !== 'ok' || !result.conversation) {
+    return res.status(500).json({
+      success: false,
+      message: result.error || 'Unable to load conversation.',
+    });
+  }
+
+  return res.json({
+    success: true,
+    role: userContext.role,
+    conversation: result.conversation,
+    messages: result.messages || [],
+  });
+});
+
+app.delete('/api/ai/conversations/:id', async (req: Request, res: Response) => {
+  const userContext = await resolveOptionalMediAiUserContext(req);
+  if (!userContext.authenticated || !userContext.role || !userContext.userId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication is required to delete a conversation.',
+    });
+  }
+
+  const conversationId = String(req.params.id || '').trim();
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+  const result = await deleteUserConversation(supabaseAdmin, conversationId, {
+    userId: userContext.userId,
+    role: userContext.role,
+  });
+
+  if (result.status === 'forbidden') {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied. You can only delete your own conversations.',
+    });
+  }
+  if (result.status === 'not_found') {
+    return res.status(404).json({
+      success: false,
+      message: 'Conversation not found.',
+    });
+  }
+  if (result.status !== 'ok') {
+    return res.status(500).json({
+      success: false,
+      message: result.error || 'Unable to delete conversation.',
+    });
+  }
+
+  // Best-effort cleanup of the remote Railway RAG session associated with this conversation
+  if (result.deletedSessionId) {
+    const { baseUrl, apiKey } = getRailwayRagConfig();
+    if (apiKey) {
+      fetch(`${baseUrl}/api/rag/session/${encodeURIComponent(result.deletedSessionId)}`, {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+      }).catch(() => {});
+    }
+  }
+
+  return res.json({
+    success: true,
+    deletedConversationId: conversationId,
+  });
+});
 
 app.post('/api/ai/chat', async (req: Request, res: Response) => {
   const rawQuestion =
@@ -7392,9 +7898,244 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  const sessionId = normalizeRagSessionId(req.body?.session_id ?? req.body?.sessionId);
   const { baseUrl, chatEndpoint, apiKey } = getRailwayRagConfig();
 
+  // Strictly resolve authenticated user identity, role & entity IDs on the server — NEVER trust req.body.role or req.body.allowed_categories
+  const userContext = await resolveOptionalMediAiUserContext(req);
+  const verifiedRole = userContext.authenticated ? userContext.role : null;
+  const verifiedUserId = userContext.authenticated ? userContext.userId || null : null;
+  const allowedCategories = resolveAuthorizedRagCategories(verifiedRole);
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+
+  // Enforce strict per-user & per-role conversation ownership
+  const requestedConversationId =
+    typeof req.body?.conversation_id === 'string'
+      ? req.body.conversation_id.trim()
+      : typeof req.body?.conversationId === 'string'
+      ? req.body.conversationId.trim()
+      : '';
+  const autoCreateConversation = Boolean(req.body?.auto_create_conversation);
+
+  let activeConversation: StoredConversation | null = null;
+  let sessionId = normalizeRagSessionId(req.body?.session_id ?? req.body?.sessionId);
+
+  if (requestedConversationId) {
+    if (!verifiedRole || !verifiedUserId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication is required to continue a saved conversation.',
+      });
+    }
+    const ownership = await verifyConversationOwnership(supabaseAdmin, requestedConversationId, {
+      userId: verifiedUserId,
+      role: verifiedRole,
+    });
+    if (ownership.status === 'forbidden') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. This conversation belongs to another account or role.',
+      });
+    }
+    if (ownership.status === 'not_found' || !ownership.conversation) {
+      return res.status(404).json({
+        success: false,
+        message: 'Conversation not found.',
+      });
+    }
+    activeConversation = ownership.conversation;
+    // Always use the server-verified conversation's own unique session_id
+    sessionId = activeConversation.session_id;
+  } else if (autoCreateConversation && verifiedRole && verifiedUserId) {
+    const created = await createUserConversation(
+      supabaseAdmin,
+      { userId: verifiedUserId, role: verifiedRole },
+      question
+    );
+    if (created.success && created.conversation) {
+      activeConversation = created.conversation;
+      sessionId = created.conversation.session_id;
+    } else {
+      sessionId = generateUniqueRoleSessionId(verifiedRole);
+    }
+  } else {
+    // Prevent reusing a session_id that belongs to another user or role
+    const rawRequestedSession = req.body?.session_id ?? req.body?.sessionId;
+    if (typeof rawRequestedSession === 'string' && rawRequestedSession.trim()) {
+      const hijacked = await isSessionOwnedByAnotherUser(supabaseAdmin, sessionId, {
+        authenticated: userContext.authenticated,
+        userId: verifiedUserId,
+        role: verifiedRole,
+      });
+      if (hijacked) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. Cannot reuse another user or role session.',
+        });
+      }
+    } else {
+      sessionId = generateUniqueRoleSessionId(verifiedRole || 'guest');
+    }
+  }
+
+  const persistTurnIfOwned = async (turn: {
+    assistantContent: string;
+    sources?: any[];
+    queryMode: string;
+    asOf?: string;
+    isError?: boolean;
+  }): Promise<{ conversationId?: string; conversationTitle?: string }> => {
+    if (!activeConversation || !verifiedRole || !verifiedUserId) {
+      return {};
+    }
+    const appended = await appendConversationTurn(
+      supabaseAdmin,
+      activeConversation,
+      { userId: verifiedUserId, role: verifiedRole },
+      {
+        userContent: question,
+        assistantContent: turn.assistantContent,
+        sources: turn.sources || null,
+        queryMode: turn.queryMode,
+        asOf: turn.asOf || null,
+        isError: turn.isError,
+      }
+    );
+    return {
+      conversationId: activeConversation.id,
+      conversationTitle: appended.updatedTitle,
+    };
+  };
+
+  // Detect whether question needs live Supabase queries, static RAG knowledge, or hybrid combination
+  const intent = classifyChatIntent(question);
+  const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  // 1. LIVE DATABASE MODE: answer strictly from live Supabase Silver queries (never rely on RAG for numeric counts)
+  if (intent.mode === 'live_db') {
+    const liveBundle = await executeLiveHospitalQueries(supabaseAdmin, intent.metrics, userContext);
+
+    logSafeRagDiagnostics({
+      mode: 'live_db',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway: [],
+      authorizedChunks: [],
+    });
+
+    const convMeta = await persistTurnIfOwned({
+      assistantContent: liveBundle.formattedReply,
+      sources: liveBundle.sources,
+      queryMode: 'live_db',
+      asOf: liveBundle.asOfDisplay,
+    });
+
+    return res.json({
+      success: true,
+      reply: liveBundle.formattedReply,
+      sessionId,
+      ...convMeta,
+      timestamp,
+      ...(liveBundle.sources.length > 0 ? { sources: liveBundle.sources } : {}),
+      ...(verifiedRole ? { userRole: verifiedRole } : {}),
+      authorizedCategories: allowedCategories,
+      queryMode: 'live_db',
+      asOf: liveBundle.asOfDisplay,
+      isConfigured: true,
+    });
+  }
+
+  // 2. HYBRID MODE: combine authorized live Supabase queries + existing Railway RAG knowledge retrieval
+  if (intent.mode === 'hybrid') {
+    const [liveBundle, authorizedChunks] = await Promise.all([
+      executeLiveHospitalQueries(supabaseAdmin, intent.metrics, userContext),
+      retrieveAuthorizedRagChunks(
+        supabaseAdmin,
+        intent.ragQuestion,
+        allowedCategories,
+        { baseUrl, apiKey },
+        allowedCategories.length > 2 ? 15 : 5
+      ),
+    ]);
+
+    const { outcome: ragOutcome, categoriesSentToRailway, focusedCategoriesUsed } =
+      await invokeRailwayRagWithMultiCategorySupport({
+        question: intent.ragQuestion,
+        sessionId,
+        verifiedRole,
+        allowedCategories,
+        authorizedChunks,
+        chatEndpoint,
+        apiKey,
+      });
+
+    const allowedSet = new Set<string>(allowedCategories);
+    const railwaySources =
+      ragOutcome.ok && Array.isArray(ragOutcome.sources)
+        ? ragOutcome.sources.filter(
+            (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
+          )
+        : [];
+
+    const prioritizedChunks = focusedCategoriesUsed
+      ? [
+          ...authorizedChunks.filter((c) => focusedCategoriesUsed.includes(c.category)),
+          ...authorizedChunks.filter((c) => !focusedCategoriesUsed.includes(c.category)),
+        ]
+      : authorizedChunks;
+
+    const mappedRagSources =
+      railwaySources.length > 0
+        ? railwaySources
+        : prioritizedChunks.slice(0, 3).map((chunk) => ({
+            source: chunk.file_name,
+            title: chunk.title,
+            section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
+            chunkId: chunk.chunk_id,
+            score: Number(chunk.similarity.toFixed(3)),
+          }));
+
+    logSafeRagDiagnostics({
+      mode: 'hybrid',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway,
+      focusedCategoriesUsed,
+      authorizedChunks,
+      railwaySources,
+    });
+
+    const combinedReply = combineHybridResponses(
+      liveBundle,
+      ragOutcome.ok ? ragOutcome.answer || null : null,
+      ragOutcome.ok
+        ? 'No additional hospital policy documents matched the knowledge portion of your question.'
+        : 'Hospital knowledge base guidance is temporarily unavailable, while the live database statistics above reflect current verified records.'
+    );
+
+    const mergedSources = [...liveBundle.sources, ...mappedRagSources];
+    const convMeta = await persistTurnIfOwned({
+      assistantContent: combinedReply,
+      sources: mergedSources,
+      queryMode: 'hybrid',
+      asOf: liveBundle.asOfDisplay,
+    });
+
+    return res.json({
+      success: true,
+      reply: combinedReply,
+      sessionId: activeConversation ? activeConversation.session_id : ragOutcome.sessionId || sessionId,
+      ...convMeta,
+      timestamp,
+      ...(mergedSources.length > 0 ? { sources: mergedSources } : {}),
+      ...(verifiedRole ? { userRole: verifiedRole } : {}),
+      authorizedCategories: allowedCategories,
+      queryMode: 'hybrid',
+      asOf: liveBundle.asOfDisplay,
+      isConfigured: true,
+    });
+  }
+
+  // 3. STATIC RAG MODE: preserve exact existing Railway Advanced RAG + role-filtered retrieval workflow
   if (!apiKey) {
     return res.status(502).json({
       success: false,
@@ -7404,144 +8145,95 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  // Strictly resolve authenticated user role on the server — NEVER trust req.body.role or req.body.allowed_categories
-  const userContext = await resolveOptionalMediAiUserRole(req);
-  const verifiedRole = userContext.authenticated ? userContext.role : null;
-  const allowedCategories = resolveAuthorizedRagCategories(verifiedRole);
-
-  // Retrieve authorized role-filtered document chunks from Supabase pgvector / FTS (Active documents only)
-  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
   const authorizedChunks = await retrieveAuthorizedRagChunks(
     supabaseAdmin,
     question,
     allowedCategories,
     { baseUrl, apiKey },
-    5
+    allowedCategories.length > 2 ? 15 : 5
   );
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-    Authorization: `Bearer ${apiKey}`,
-  };
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), RAILWAY_RAG_TIMEOUT_MS);
-
-  try {
-    const upstreamRes = await fetch(chatEndpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        question,
-        session_id: sessionId,
-        role: verifiedRole || 'guest',
-        allowed_categories: allowedCategories,
-      }),
-      signal: controller.signal,
+  const { outcome: ragOutcome, categoriesSentToRailway, focusedCategoriesUsed } =
+    await invokeRailwayRagWithMultiCategorySupport({
+      question,
+      sessionId,
+      verifiedRole,
+      allowedCategories,
+      authorizedChunks,
+      chatEndpoint,
+      apiKey,
     });
 
-    const rawBody = await upstreamRes.text();
-    let payload: any = null;
-    try {
-      payload = rawBody ? JSON.parse(rawBody) : null;
-    } catch {
-      payload = null;
-    }
-
-    if (!upstreamRes.ok) {
-      if (upstreamRes.status === 401 || upstreamRes.status === 403) {
-        return res.status(502).json({
-          success: false,
-          message:
-            'Unable to authenticate with the MediAI Assistant backend. Please ensure RAG_API_KEY is configured on the server.',
-          isConfigured: false,
-        });
-      }
-
-      if (upstreamRes.status === 422) {
-        const validationDetail = Array.isArray(payload?.detail)
-          ? payload.detail
-              .map((d: any) => d?.msg)
-              .filter(Boolean)
-              .join('; ')
-          : typeof payload?.detail === 'string'
-          ? payload.detail
-          : 'Invalid request parameters.';
-
-        return res.status(400).json({
-          success: false,
-          message: `Request validation failed: ${validationDetail}`,
-        });
-      }
-
-      const upstreamDetail =
-        typeof payload?.detail === 'string'
-          ? payload.detail
-          : typeof payload?.message === 'string'
-          ? payload.message
-          : `Assistant backend returned HTTP ${upstreamRes.status}.`;
-
-      return res.status(upstreamRes.status >= 500 ? 502 : upstreamRes.status).json({
-        success: false,
-        message: upstreamDetail,
-      });
-    }
-
-    if (!payload || typeof payload.answer !== 'string' || !payload.answer.trim()) {
-      return res.status(502).json({
-        success: false,
-        message: 'Received an unexpected response format from the MediAI Assistant backend.',
-      });
-    }
-
-    // Only surface sources belonging to authorized categories
-    const allowedSet = new Set<string>(allowedCategories);
-    const railwaySources = Array.isArray(payload.sources)
-      ? payload.sources.filter(
-          (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
-        )
-      : [];
-
-    const mappedRoleSources =
-      railwaySources.length > 0
-        ? railwaySources
-        : authorizedChunks.slice(0, 3).map((chunk) => ({
-            source: chunk.file_name,
-            title: chunk.title,
-            section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
-            chunkId: chunk.chunk_id,
-            score: Number(chunk.similarity.toFixed(3)),
-          }));
-
-    return res.json({
-      success: true,
-      reply: payload.answer,
-      sessionId: typeof payload.session_id === 'string' ? payload.session_id : sessionId,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      ...(mappedRoleSources.length > 0 ? { sources: mappedRoleSources } : {}),
-      ...(verifiedRole ? { userRole: verifiedRole } : {}),
-      authorizedCategories: allowedCategories,
-      isConfigured: true,
+  if (!ragOutcome.ok) {
+    logSafeRagDiagnostics({
+      mode: 'static_rag_error',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway,
+      focusedCategoriesUsed,
+      authorizedChunks,
     });
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      return res.status(504).json({
-        success: false,
-        message:
-          'The MediAI Assistant service took too long to respond. Please try your question again.',
-      });
-    }
-
-    console.error('[MediAI Assistant Proxy] Railway RAG connectivity error:', err?.message || err);
-    return res.status(502).json({
+    return res.status(ragOutcome.httpStatus).json({
       success: false,
-      message:
-        'Unable to connect to the MediAI Assistant service right now. Please check your connection and try again.',
+      message: ragOutcome.errorMessage,
+      ...(ragOutcome.isConfigured === false ? { isConfigured: false } : {}),
     });
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  // Only surface sources belonging to authorized categories
+  const allowedSet = new Set<string>(allowedCategories);
+  const railwaySources = Array.isArray(ragOutcome.sources)
+    ? ragOutcome.sources.filter(
+        (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
+      )
+    : [];
+
+  const prioritizedChunks = focusedCategoriesUsed
+    ? [
+        ...authorizedChunks.filter((c) => focusedCategoriesUsed.includes(c.category)),
+        ...authorizedChunks.filter((c) => !focusedCategoriesUsed.includes(c.category)),
+      ]
+    : authorizedChunks;
+
+  const mappedRoleSources =
+    railwaySources.length > 0
+      ? railwaySources
+      : prioritizedChunks.slice(0, 3).map((chunk) => ({
+          source: chunk.file_name,
+          title: chunk.title,
+          section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
+          chunkId: chunk.chunk_id,
+          score: Number(chunk.similarity.toFixed(3)),
+        }));
+
+  logSafeRagDiagnostics({
+    mode: 'static_rag',
+    verifiedRole,
+    allowedCategories,
+    categoriesSentToRailway,
+    focusedCategoriesUsed,
+    authorizedChunks,
+    railwaySources,
+  });
+
+  const convMeta = await persistTurnIfOwned({
+    assistantContent: ragOutcome.answer || '',
+    sources: mappedRoleSources,
+    queryMode: 'static_rag',
+  });
+
+  return res.json({
+    success: true,
+    reply: ragOutcome.answer,
+    sessionId: activeConversation ? activeConversation.session_id : ragOutcome.sessionId || sessionId,
+    ...convMeta,
+    timestamp,
+    ...(mappedRoleSources.length > 0 ? { sources: mappedRoleSources } : {}),
+    ...(verifiedRole ? { userRole: verifiedRole } : {}),
+    authorizedCategories: allowedCategories,
+    queryMode: 'static_rag',
+    isConfigured: true,
+  });
 });
 
 // ============================================================================
@@ -7578,7 +8270,7 @@ app.get(
     if (rawCategory && !category) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid category. Allowed categories: patients, doctors, staff, common.',
+        message: 'Invalid category. Allowed categories: patients, doctors, staff, common, admin.',
       });
     }
 
@@ -7728,7 +8420,7 @@ app.post(
     if (!category) {
       return res.status(400).json({
         success: false,
-        message: 'Valid category required: patients, doctors, staff, or common.',
+        message: 'Valid category required: patients, doctors, staff, common, or admin.',
       });
     }
 
@@ -7826,6 +8518,20 @@ app.delete('/api/ai/session/:sessionId', async (req: Request, res: Response) => 
   }
 
   const sessionId = req.params.sessionId.trim();
+  const userContext = await resolveOptionalMediAiUserContext(req);
+  const supabaseAdmin = isDatabaseConnected ? getSupabaseAdmin() : null;
+  const ownedByOther = await isSessionOwnedByAnotherUser(supabaseAdmin, sessionId, {
+    authenticated: userContext.authenticated,
+    userId: userContext.userId || null,
+    role: userContext.role || null,
+  });
+  if (ownedByOther) {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied. Cannot delete another user or role session.',
+    });
+  }
+
   const { baseUrl, apiKey } = getRailwayRagConfig();
 
   if (!apiKey) {

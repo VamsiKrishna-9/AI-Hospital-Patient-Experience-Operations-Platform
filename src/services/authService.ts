@@ -194,6 +194,18 @@ class AuthService {
       sessionStorage.removeItem(AuthService.SESSION_USER_KEY);
       sessionStorage.removeItem(AuthService.CURRENT_PATIENT_KEY);
       localStorage.removeItem('mediai_remembered_token');
+
+      // Clear any client-side AI chat history or session IDs so the next account starts isolated
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith('mediai_ai_')) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        sessionStorage.removeItem(key);
+      }
     } catch {
       // storage unavailable
     }

@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { authService } from './authService';
+import type { HospitalRole } from '../types/auth';
+
 export interface AssistantSource {
   source: string;
   title: string;
@@ -20,32 +23,71 @@ export interface ChatMessage {
   timestamp: string;
   quickActions?: Array<{
     label: string;
-    action: 'book-appointment' | 'view-appointments' | 'view-labs' | 'view-prescriptions' | 'view-feedback' | 'contact-support';
+    action:
+      | 'book-appointment'
+      | 'view-appointments'
+      | 'view-labs'
+      | 'view-prescriptions'
+      | 'view-feedback'
+      | 'contact-support';
   }>;
   sources?: AssistantSource[];
   isError?: boolean;
+}
+
+export interface ConversationSummary {
+  id: string;
+  user_id: string;
+  role: HospitalRole;
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  last_message_at: string;
+  message_count?: number;
 }
 
 export interface AiChatResponse {
   success: boolean;
   reply: string;
   sessionId?: string;
+  conversationId?: string;
+  conversationTitle?: string;
   timestamp: string;
   quickActions?: Array<{
     label: string;
-    action: 'book-appointment' | 'view-appointments' | 'view-labs' | 'view-prescriptions' | 'view-feedback' | 'contact-support';
+    action:
+      | 'book-appointment'
+      | 'view-appointments'
+      | 'view-labs'
+      | 'view-prescriptions'
+      | 'view-feedback'
+      | 'contact-support';
   }>;
   sources?: AssistantSource[];
   isConfigured?: boolean;
   message?: string;
   isError?: boolean;
+  queryMode?: 'live_db' | 'static_rag' | 'hybrid';
+  authorizedCategories?: string[];
+  userRole?: HospitalRole;
 }
 
-import { authService } from './authService';
-
-const CHAT_HISTORY_STORAGE_KEY = 'mediai_ai_assistant_history';
-const CHAT_SESSION_STORAGE_KEY = 'mediai_ai_assistant_session_id';
+const LEGACY_CHAT_HISTORY_KEY = 'mediai_ai_assistant_history';
+const LEGACY_CHAT_SESSION_KEY = 'mediai_ai_assistant_session_id';
 const CHATBOT_ENABLED_STORAGE_KEY = 'mediai_ai_assistant_enabled';
+const SCOPED_KEY_PREFIX = 'mediai_ai_conv_';
+
+function formatMessageTime(isoOrString?: string): string {
+  if (!isoOrString) {
+    return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  const parsed = new Date(isoOrString);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return isoOrString;
+}
 
 class AiChatService {
   /**
@@ -69,8 +111,7 @@ class AiChatService {
     try {
       localStorage.setItem(CHATBOT_ENABLED_STORAGE_KEY, enabled ? 'true' : 'false');
 
-      // Sync with server-side user preferences if token available
-      const token = this.getAuthToken();
+      const token = await this.getFreshAuthToken();
       if (token) {
         try {
           const res = await fetch('/api/user/preferences', {
@@ -113,7 +154,7 @@ class AiChatService {
    * Fetch user preferences from server
    */
   public async fetchServerPreferences(): Promise<{ chatbotEnabled: boolean }> {
-    const token = this.getAuthToken();
+    const token = await this.getFreshAuthToken();
     if (!token) {
       return { chatbotEnabled: this.isChatbotEnabled() };
     }
@@ -141,82 +182,222 @@ class AiChatService {
   }
 
   /**
-   * Retrieve saved conversation history
+   * Generates a brand-new unique session ID for unauthenticated guest chat.
+   * Never reused across authenticated accounts or roles.
    */
-  public getHistory(): ChatMessage[] {
-    try {
-      const raw = sessionStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
-      if (!raw) return [];
-      return JSON.parse(raw);
-    } catch {
-      return [];
+  public createGuestSessionId(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `mediai-guest-${crypto.randomUUID()}`;
     }
+    return `mediai-guest-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
   /**
-   * Save conversation history to session storage
+   * Wipes all browser-side chat state (legacy shared keys + scoped keys) on logout
+   * or account switch so no previous account or role conversation is ever exposed.
    */
-  public saveHistory(messages: ChatMessage[]): void {
+  public clearAllClientChatState(): void {
     try {
-      // Keep last 30 messages in storage
-      const trimmed = messages.slice(-30);
-      sessionStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(trimmed));
-    } catch (err) {
-      console.error('[AI Assistant] History storage error:', err);
-    }
-  }
-
-  /**
-   * Retrieve or generate a stable per-conversation session ID (1..128 chars)
-   * required by the Railway FastAPI Advanced RAG API.
-   */
-  public getSessionId(): string {
-    try {
-      const existing = sessionStorage.getItem(CHAT_SESSION_STORAGE_KEY);
-      if (existing && existing.trim().length > 0 && existing.trim().length <= 128) {
-        return existing.trim();
+      sessionStorage.removeItem(LEGACY_CHAT_HISTORY_KEY);
+      sessionStorage.removeItem(LEGACY_CHAT_SESSION_KEY);
+      const keysToDelete: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && (key.startsWith(SCOPED_KEY_PREFIX) || key.startsWith('mediai_ai_'))) {
+          keysToDelete.push(key);
+        }
       }
-      const generated =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? `mediai-${crypto.randomUUID()}`
-          : `mediai-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, generated);
-      return generated;
-    } catch {
-      return `mediai-${Date.now()}`;
-    }
-  }
-
-  /**
-   * Clear conversation history and reset remote conversation session
-   */
-  public clearHistory(): void {
-    try {
-      const previousSessionId = sessionStorage.getItem(CHAT_SESSION_STORAGE_KEY);
-      sessionStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
-      sessionStorage.removeItem(CHAT_SESSION_STORAGE_KEY);
-
-      if (previousSessionId) {
-        fetch(`/api/ai/session/${encodeURIComponent(previousSessionId)}`, {
-          method: 'DELETE',
-        }).catch(() => {
-          // Best-effort remote session cleanup
-        });
+      for (const key of keysToDelete) {
+        sessionStorage.removeItem(key);
       }
-    } catch (err) {
-      console.error('[AI Assistant] History clearance error:', err);
+    } catch {
+      // Ignore storage unavailable errors
     }
   }
 
   /**
-   * Send message to MediAI backend proxy -> Railway Advanced RAG API
+   * Lists server-verified conversations strictly owned by the currently authenticated user & role.
+   */
+  public async listConversations(): Promise<{
+    success: boolean;
+    conversations: ConversationSummary[];
+    message?: string;
+  }> {
+    const token = await this.getFreshAuthToken();
+    if (!token) {
+      return { success: true, conversations: [] };
+    }
+
+    try {
+      const res = await fetch('/api/ai/conversations', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return {
+          success: false,
+          conversations: [],
+          message: data.message || 'Unable to load conversations.',
+        };
+      }
+      return {
+        success: true,
+        conversations: Array.isArray(data.conversations) ? data.conversations : [],
+      };
+    } catch {
+      return {
+        success: false,
+        conversations: [],
+        message: 'Unable to reach conversation service.',
+      };
+    }
+  }
+
+  /**
+   * Creates a new server-owned conversation with a freshly minted unique session_id.
+   */
+  public async createConversation(title?: string): Promise<{
+    success: boolean;
+    conversation?: ConversationSummary;
+    message?: string;
+  }> {
+    const token = await this.getFreshAuthToken();
+    if (!token) {
+      return { success: false, message: 'Sign in to save conversations.' };
+    }
+
+    try {
+      const res = await fetch('/api/ai/conversations', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(title ? { title } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success || !data.conversation) {
+        return {
+          success: false,
+          message: data.message || 'Unable to create a new conversation.',
+        };
+      }
+      return {
+        success: true,
+        conversation: data.conversation as ConversationSummary,
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Unable to reach conversation service.',
+      };
+    }
+  }
+
+  /**
+   * Loads a single owned conversation and its chronological messages from the server.
+   */
+  public async getConversation(conversationId: string): Promise<{
+    success: boolean;
+    conversation?: ConversationSummary;
+    messages: ChatMessage[];
+    message?: string;
+  }> {
+    const token = await this.getFreshAuthToken();
+    if (!token) {
+      return { success: false, messages: [], message: 'Authentication required.' };
+    }
+
+    try {
+      const res = await fetch(`/api/ai/conversations/${encodeURIComponent(conversationId)}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return {
+          success: false,
+          messages: [],
+          message: data.message || 'Unable to load conversation.',
+        };
+      }
+
+      const rawMessages = Array.isArray(data.messages) ? data.messages : [];
+      const mappedMessages: ChatMessage[] = rawMessages.map((m: any) => ({
+        id: m.id || `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: m.sender === 'user' ? 'user' : 'model',
+        content: String(m.content || ''),
+        timestamp: formatMessageTime(m.created_at),
+        sources: Array.isArray(m.sources) ? m.sources : undefined,
+        quickActions: Array.isArray(m.quick_actions) ? m.quick_actions : undefined,
+        isError: Boolean(m.is_error),
+      }));
+
+      return {
+        success: true,
+        conversation: data.conversation as ConversationSummary,
+        messages: mappedMessages,
+      };
+    } catch {
+      return {
+        success: false,
+        messages: [],
+        message: 'Unable to load conversation messages.',
+      };
+    }
+  }
+
+  /**
+   * Deletes an owned conversation on the server (and clears its remote Railway session).
+   */
+  public async deleteConversation(conversationId: string): Promise<{
+    success: boolean;
+    message?: string;
+  }> {
+    const token = await this.getFreshAuthToken();
+    if (!token) {
+      return { success: false, message: 'Authentication required.' };
+    }
+
+    try {
+      const res = await fetch(`/api/ai/conversations/${encodeURIComponent(conversationId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return {
+          success: false,
+          message: data.message || 'Unable to delete conversation.',
+        };
+      }
+      return { success: true };
+    } catch {
+      return { success: false, message: 'Unable to delete conversation.' };
+    }
+  }
+
+  /**
+   * Send message to MediAI backend proxy -> Hybrid Live DB / Railway Advanced RAG API.
+   * Role and authorized categories are NEVER supplied by the client; they are strictly
+   * resolved server-side from the verified Bearer JWT.
    */
   public async sendMessage(
     message: string,
-    _history: ChatMessage[] = []
+    options?: {
+      conversationId?: string | null;
+      sessionId?: string | null;
+      autoCreateConversation?: boolean;
+    }
   ): Promise<AiChatResponse> {
-    const token = this.getAuthToken();
-    const sessionId = this.getSessionId();
+    const token = await this.getFreshAuthToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -224,14 +405,23 @@ class AiChatService {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
+    const payload: Record<string, unknown> = {
+      message,
+    };
+    if (options?.conversationId) {
+      payload.conversation_id = options.conversationId;
+    } else if (options?.autoCreateConversation && token) {
+      payload.auto_create_conversation = true;
+    }
+    if (options?.sessionId) {
+      payload.session_id = options.sessionId;
+    }
+
     try {
       const res = await fetch('/api/ai/chat', {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          message,
-          session_id: sessionId,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const data = await res.json().catch(() => ({}));
@@ -255,29 +445,28 @@ class AiChatService {
         };
       }
 
-      const returnedSessionId =
-        typeof data.sessionId === 'string' && data.sessionId.trim()
-          ? data.sessionId.trim()
-          : sessionId;
-      try {
-        sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, returnedSessionId);
-      } catch {
-        // Ignore storage write error
-      }
-
       return {
         success: true,
         reply: data.reply,
-        sessionId: returnedSessionId,
-        timestamp: data.timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        sessionId: typeof data.sessionId === 'string' ? data.sessionId : options?.sessionId || undefined,
+        conversationId: typeof data.conversationId === 'string' ? data.conversationId : options?.conversationId || undefined,
+        conversationTitle: typeof data.conversationTitle === 'string' ? data.conversationTitle : undefined,
+        timestamp:
+          data.timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         quickActions: data.quickActions,
         sources: Array.isArray(data.sources) ? data.sources : undefined,
         isConfigured: data.isConfigured !== false,
+        queryMode: data.queryMode,
+        authorizedCategories: Array.isArray(data.authorizedCategories)
+          ? data.authorizedCategories
+          : undefined,
+        userRole: data.userRole,
       };
     } catch {
       return {
         success: false,
-        reply: 'Network connection error: Unable to reach the MediAI assistant service. Please check your connectivity and try again.',
+        reply:
+          'Network connection error: Unable to reach the MediAI assistant service. Please check your connectivity and try again.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         isError: true,
       };
@@ -286,6 +475,25 @@ class AiChatService {
 
   private getAuthToken(): string | null {
     return authService.getAuthToken();
+  }
+
+  /**
+   * Ensures an authenticated user's JWT is refreshed if expired before calling
+   * /api/ai/* so server-side role resolution never silently degrades to guest/common-only.
+   */
+  private async getFreshAuthToken(): Promise<string | null> {
+    let token = this.getAuthToken();
+    if (token && authService.isTokenExpired()) {
+      try {
+        const refreshed = await authService.refreshToken();
+        if (refreshed) {
+          token = this.getAuthToken();
+        }
+      } catch {
+        // Proceed with existing token if refresh fails transiently
+      }
+    }
+    return token;
   }
 }
 

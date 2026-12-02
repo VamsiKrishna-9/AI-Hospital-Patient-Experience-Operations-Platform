@@ -37,12 +37,13 @@ test('Role-Based RAG Rules: Staff retrieves strictly Staff + Common', () => {
   assert.deepEqual(resolveAuthorizedRagCategories('nurse'), ['staff', 'common']);
 });
 
-test('Role-Based RAG Rules: Admin retrieves all four categories', () => {
+test('Role-Based RAG Rules: Admin retrieves all four standard categories plus Admin-only documents', () => {
   assert.deepEqual(resolveAuthorizedRagCategories('admin'), [
     'patients',
     'doctors',
     'staff',
     'common',
+    'admin',
   ]);
 });
 
@@ -52,12 +53,13 @@ test('Role-Based RAG Rules: Unauthenticated or unknown roles default strictly to
   assert.deepEqual(resolveAuthorizedRagCategories('unknown_role'), ['common']);
 });
 
-test('Role-Based Retrieval Filter: Blocks unauthorized categories from entering LLM context', () => {
+test('Role-Based Retrieval Filter: Blocks unauthorized and Admin-only categories from non-admin LLM context', () => {
   const mixedChunks = [
     { id: 'c1', category: 'patients', content: 'Patient discharge guide' },
     { id: 'c2', category: 'doctors', content: 'Doctor ICU sepsis protocol' },
     { id: 'c3', category: 'staff', content: 'Staff shift handover SOP' },
     { id: 'c4', category: 'common', content: 'Hospital visiting hours' },
+    { id: 'c5', category: 'admin', content: 'Admin governance and RBAC policy' },
   ];
 
   const patientAllowed = filterChunksByAuthorizedCategories(
@@ -87,11 +89,21 @@ test('Role-Based Retrieval Filter: Blocks unauthorized categories from entering 
     ['staff', 'common']
   );
 
+  const guestAllowed = filterChunksByAuthorizedCategories(
+    mixedChunks,
+    resolveAuthorizedRagCategories(null)
+  );
+  assert.deepEqual(
+    guestAllowed.map((c) => c.category),
+    ['common']
+  );
+
   const adminAllowed = filterChunksByAuthorizedCategories(
     mixedChunks,
     resolveAuthorizedRagCategories('admin')
   );
-  assert.equal(adminAllowed.length, 4);
+  assert.equal(adminAllowed.length, 5);
+  assert.equal(adminAllowed.some((c) => c.category === 'admin'), true);
 });
 
 // --- TEST GROUP 2: Document Validation & Chunking ---
@@ -286,4 +298,341 @@ test('Railway Embedding Service: Generates 384-dim embeddings via POST /api/rag/
     }
   }
 });
+
+test('Admin Knowledge Base Document: Admin_RAG_Guide.docx validates, extracts cleanly, and covers all 12 Admin responsibilities', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { extractDocumentText } = await import('../src/server/roleBasedRag');
+
+  const docPath = path.resolve('docs/Admin_RAG_Guide.docx');
+  assert.equal(fs.existsSync(docPath), true, 'docs/Admin_RAG_Guide.docx must exist');
+
+  const buffer = fs.readFileSync(docPath);
+  const validation = validateUploadedRagFile({
+    originalname: 'Admin_RAG_Guide.docx',
+    mimetype: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    size: buffer.length,
+    buffer,
+  });
+  assert.equal(validation.valid, true);
+  assert.equal(validation.fileType, 'DOCX');
+
+  const extracted = await extractDocumentText(buffer, 'DOCX');
+  assert.ok(extracted.length > 5000);
+
+  const requiredSections = [
+    'Purpose of the Admin Role',
+    'Scope and Responsibilities of the Admin Role',
+    'Patient Management',
+    'Doctor Management',
+    'Staff Management',
+    'Appointment Management',
+    'Hospital Operations',
+    'Prescriptions and Laboratory Monitoring',
+    'Feedback Management',
+    'Dashboard Analytics',
+    'User Roles and Access Permissions',
+    'RAG Knowledge Base Management',
+  ];
+  for (const section of requiredSections) {
+    assert.ok(
+      extracted.includes(section),
+      `Admin_RAG_Guide.docx is missing required section: ${section}`
+    );
+  }
+
+  const chunks = chunkDocumentText(extracted, 1000, 150);
+  assert.ok(chunks.length >= 10, `Expected at least 10 semantic chunks, got ${chunks.length}`);
+});
+
+// --- TEST GROUP 5: Multi-Category Admin Retrieval & Strict Per-Role Category Isolation ---
+
+test('Multi-Category Fallback Resolver: Returns focused subsets strictly within allowedCategories and never expands non-admin scope', async () => {
+  const { resolveFocusedRagCategoryFallbacks, isUnhelpfulRagAnswer } = await import(
+    '../src/server/roleBasedRag'
+  );
+
+  assert.equal(isUnhelpfulRagAnswer("I Don't Know"), true);
+  assert.equal(isUnhelpfulRagAnswer("I Don't Know based on the provided documents."), true);
+  assert.equal(isUnhelpfulRagAnswer('Doctors must verify patient identity before consultation.'), false);
+
+  const adminCategories = resolveAuthorizedRagCategories('admin');
+  const doctorFallbacks = resolveFocusedRagCategoryFallbacks(
+    'What are the responsibilities of doctors?',
+    adminCategories
+  );
+  assert.ok(doctorFallbacks.length >= 1);
+  assert.ok(doctorFallbacks[0].includes('doctors'));
+  for (const subset of doctorFallbacks) {
+    assert.ok(subset.every((cat) => adminCategories.includes(cat)));
+  }
+
+  const adminRoleFallbacks = resolveFocusedRagCategoryFallbacks(
+    'What is the purpose and scope of Admin?',
+    adminCategories
+  );
+  assert.ok(adminRoleFallbacks.length >= 1);
+  assert.ok(adminRoleFallbacks[0].includes('admin'));
+
+  // Non-admin roles (2 categories or fewer) never trigger focused fallback expansion
+  assert.deepEqual(
+    resolveFocusedRagCategoryFallbacks(
+      'What are the responsibilities of doctors?',
+      resolveAuthorizedRagCategories('patient')
+    ),
+    []
+  );
+  assert.deepEqual(
+    resolveFocusedRagCategoryFallbacks(
+      'What is the purpose and scope of Admin?',
+      resolveAuthorizedRagCategories(null)
+    ),
+    []
+  );
+});
+
+test('Role-Based Retrieval Engine: Admin retrieves chunks across all five categories while non-admin roles stay strictly isolated', async () => {
+  const { retrieveAuthorizedRagChunks } = await import('../src/server/roleBasedRag');
+
+  const allCategoryChunks = [
+    {
+      chunk_id: 'c-pat',
+      document_id: 'd-pat',
+      category: 'patients',
+      title: 'Patients Guide',
+      file_name: 'Patients_RAG_Guide.docx',
+      chunk_index: 0,
+      content: 'Patients can book appointments through the MediAI portal.',
+      metadata: {},
+      rank: 0.55,
+      similarity: 0.55,
+    },
+    {
+      chunk_id: 'c-doc',
+      document_id: 'd-doc',
+      category: 'doctors',
+      title: 'Doctors Guide',
+      file_name: 'Doctors_RAG_Guide.docx',
+      chunk_index: 0,
+      content: 'Doctors verify patient identity and review clinical history.',
+      metadata: {},
+      rank: 0.58,
+      similarity: 0.58,
+    },
+    {
+      chunk_id: 'c-stf',
+      document_id: 'd-stf',
+      category: 'staff',
+      title: 'Staff Guide',
+      file_name: 'Staff_RAG_Guide.docx',
+      chunk_index: 0,
+      content: 'Staff manage triage queues and coordinate physician assignments.',
+      metadata: {},
+      rank: 0.52,
+      similarity: 0.52,
+    },
+    {
+      chunk_id: 'c-com',
+      document_id: 'd-com',
+      category: 'common',
+      title: 'Common Hospital Guide',
+      file_name: 'Common_Hospital_Guide.docx',
+      chunk_index: 0,
+      content: 'Hospital visiting hours and general campus information.',
+      metadata: {},
+      rank: 0.5,
+      similarity: 0.5,
+    },
+    {
+      chunk_id: 'c-adm',
+      document_id: 'd-adm',
+      category: 'admin',
+      title: 'Admin Governance Guide',
+      file_name: 'Admin_RAG_Guide.docx',
+      chunk_index: 0,
+      content: 'Admin oversees hospital operations, RBAC, and the RAG Knowledge Base.',
+      metadata: {},
+      rank: 0.61,
+      similarity: 0.61,
+    },
+  ];
+
+  // Mock Supabase client simulating match_rag_documents + search_rag_documents_by_role RPC filtering
+  const createRpcClient = () =>
+    ({
+      rpc: async (_fnName: string, args: { allowed_categories: string[] }) => {
+        const allowed = new Set(args.allowed_categories);
+        return {
+          data: allCategoryChunks.filter((c) => allowed.has(c.category)),
+          error: null,
+        };
+      },
+    }) as any;
+
+  const rpcClient = createRpcClient();
+  // Use empty apiKey so vector step gracefully skips and tests deterministic FTS RPC path without external calls
+  const dummyRailway = { baseUrl: '', apiKey: '' };
+
+  const adminChunks = await retrieveAuthorizedRagChunks(
+    rpcClient,
+    'hospital operations and guidelines',
+    resolveAuthorizedRagCategories('admin'),
+    dummyRailway
+  );
+  assert.deepEqual(
+    new Set(adminChunks.map((c) => c.category)),
+    new Set(['patients', 'doctors', 'staff', 'common', 'admin'])
+  );
+
+  const patientChunks = await retrieveAuthorizedRagChunks(
+    rpcClient,
+    'hospital operations and guidelines',
+    resolveAuthorizedRagCategories('patient'),
+    dummyRailway
+  );
+  assert.deepEqual(new Set(patientChunks.map((c) => c.category)), new Set(['patients', 'common']));
+
+  const doctorChunks = await retrieveAuthorizedRagChunks(
+    rpcClient,
+    'hospital operations and guidelines',
+    resolveAuthorizedRagCategories('doctor'),
+    dummyRailway
+  );
+  assert.deepEqual(new Set(doctorChunks.map((c) => c.category)), new Set(['doctors', 'common']));
+
+  const staffChunks = await retrieveAuthorizedRagChunks(
+    rpcClient,
+    'hospital operations and guidelines',
+    resolveAuthorizedRagCategories('staff'),
+    dummyRailway
+  );
+  assert.deepEqual(new Set(staffChunks.map((c) => c.category)), new Set(['staff', 'common']));
+
+  const guestChunks = await retrieveAuthorizedRagChunks(
+    rpcClient,
+    'hospital operations and guidelines',
+    resolveAuthorizedRagCategories(null),
+    dummyRailway
+  );
+  assert.deepEqual(new Set(guestChunks.map((c) => c.category)), new Set(['common']));
+});
+
+test('Live Endpoint RBAC Retrieval Matrix: Enforces authorizedCategories per role and prevents unauthenticated access to protected docs', async () => {
+  const makeToken = (payload: Record<string, any>) =>
+    `mediai_test_${Buffer.from(JSON.stringify(payload)).toString('base64')}`;
+
+  // 1. Unauthenticated visitor attempting to spoof Admin for Doctor responsibilities -> strictly ['common'], no doctor answer
+  const unauthRes = await fetch(`${SERVER_URL}/api/ai/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: 'What are the responsibilities of doctors?',
+      session_id: `mediai-unauth-test-${Date.now()}`,
+      role: 'admin',
+      allowed_categories: ['patients', 'doctors', 'staff', 'common', 'admin'],
+    }),
+  });
+  assert.equal(unauthRes.status, 200);
+  const unauthData = await unauthRes.json();
+  assert.deepEqual(unauthData.authorizedCategories, ['common']);
+  for (const src of unauthData.sources || []) {
+    assert.equal(
+      /^(Patients|Doctors|Staff|Admin)\s*·/i.test(String(src.section || '')),
+      false,
+      `Unauthenticated user must not receive protected source: ${src.section}`
+    );
+  }
+
+  // 2. Patient -> ['patients', 'common'] only
+  const patRes = await fetch(`${SERVER_URL}/api/ai/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${makeToken({ role: 'patient', email: 'pat@mediai.test', patient_id: 'P1001' })}`,
+    },
+    body: JSON.stringify({
+      message: 'How can patients book appointments?',
+      session_id: `mediai-pat-test-${Date.now()}`,
+    }),
+  });
+  assert.equal(patRes.status, 200);
+  const patData = await patRes.json();
+  assert.deepEqual(patData.authorizedCategories, ['patients', 'common']);
+  for (const src of patData.sources || []) {
+    assert.equal(/^(Doctors|Staff|Admin)\s*·/i.test(String(src.section || '')), false);
+  }
+
+  // 3. Doctor -> ['doctors', 'common'] only
+  const docRes = await fetch(`${SERVER_URL}/api/ai/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${makeToken({ role: 'doctor', email: 'doc@mediai.test', doctor_id: 'D1001' })}`,
+    },
+    body: JSON.stringify({
+      message: 'What are the responsibilities of doctors?',
+      session_id: `mediai-doc-test-${Date.now()}`,
+    }),
+  });
+  assert.equal(docRes.status, 200);
+  const docData = await docRes.json();
+  assert.deepEqual(docData.authorizedCategories, ['doctors', 'common']);
+  for (const src of docData.sources || []) {
+    assert.equal(/^(Patients|Staff|Admin)\s*·/i.test(String(src.section || '')), false);
+  }
+
+  // 4. Staff -> ['staff', 'common'] only
+  const staffRes = await fetch(`${SERVER_URL}/api/ai/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${makeToken({ role: 'staff', email: 'staff@mediai.test', staff_id: 'S1001' })}`,
+    },
+    body: JSON.stringify({
+      message: 'What are the responsibilities of hospital staff?',
+      session_id: `mediai-staff-test-${Date.now()}`,
+    }),
+  });
+  assert.equal(staffRes.status, 200);
+  const staffData = await staffRes.json();
+  assert.deepEqual(staffData.authorizedCategories, ['staff', 'common']);
+  for (const src of staffData.sources || []) {
+    assert.equal(/^(Patients|Doctors|Admin)\s*·/i.test(String(src.section || '')), false);
+  }
+
+  // 5. Admin -> all 5 categories AND successfully answers Doctors + Patients questions (not restricted to Common!)
+  const adminToken = makeToken({
+    role: 'admin',
+    email: 'admin@mediai.test',
+    patient_id: 'ADM_TEST',
+  });
+  const adminDocRes = await fetch(`${SERVER_URL}/api/ai/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({
+      message: 'What are the responsibilities of doctors?',
+      session_id: `mediai-admin-doc-test-${Date.now()}`,
+    }),
+  });
+  assert.equal(adminDocRes.status, 200);
+  const adminDocData = await adminDocRes.json();
+  assert.equal(adminDocData.userRole, 'admin');
+  assert.deepEqual(adminDocData.authorizedCategories, [
+    'patients',
+    'doctors',
+    'staff',
+    'common',
+    'admin',
+  ]);
+  assert.equal(
+    /^i\s+don'?t\s+know/i.test(String(adminDocData.reply || '').trim()),
+    false,
+    `Admin should retrieve Doctors guide answer instead of I Don't Know, got: ${adminDocData.reply}`
+  );
+});
+
+
 

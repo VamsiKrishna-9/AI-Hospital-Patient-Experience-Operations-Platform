@@ -28,7 +28,7 @@ import { GoogleGenAI } from '@google/genai';
 export const RAG_STORAGE_BUCKET = 'rag-documents';
 export const MAX_RAG_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 
-export const RAG_CATEGORIES = ['patients', 'doctors', 'staff', 'common'] as const;
+export const RAG_CATEGORIES = ['patients', 'doctors', 'staff', 'common', 'admin'] as const;
 export type RagCategory = (typeof RAG_CATEGORIES)[number];
 
 export type RagFileType = 'PDF' | 'DOCX';
@@ -80,7 +80,7 @@ export interface FileValidationOutcome {
  * - patient -> ['patients', 'common']
  * - doctor  -> ['doctors', 'common']
  * - staff   -> ['staff', 'common'] (includes 'nurse' staff alias)
- * - admin   -> ['patients', 'doctors', 'staff', 'common']
+ * - admin   -> ['patients', 'doctors', 'staff', 'common', 'admin']
  * - guest / unauthenticated / unknown -> ['common']
  */
 export function resolveAuthorizedRagCategories(
@@ -89,7 +89,9 @@ export function resolveAuthorizedRagCategories(
   const normalized = (verifiedRole || '').toLowerCase().trim();
   switch (normalized) {
     case 'admin':
-      return ['patients', 'doctors', 'staff', 'common'];
+    case 'administrator':
+    case 'super_admin':
+      return ['patients', 'doctors', 'staff', 'common', 'admin'];
     case 'doctor':
       return ['doctors', 'common'];
     case 'staff':
@@ -644,16 +646,24 @@ export async function ensureRagStorageBucket(client: SupabaseClient): Promise<{
 function isMissingRagSchemaError(err: any): boolean {
   const code = String(err?.code || '');
   const msg = String(err?.message || '').toLowerCase();
+  if (code === '23514' || msg.includes('violates check constraint')) {
+    return false;
+  }
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
     msg.includes('could not find the table') ||
     msg.includes('relation "public.rag_documents" does not exist') ||
-    msg.includes('rag_documents')
+    msg.includes('relation "rag_documents" does not exist')
   );
 }
 
 export function formatRagSchemaHint(err: any): string {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  if (code === '23514' || msg.includes('rag_documents_category_check') || msg.includes('rag_document_chunks_category_check')) {
+    return 'The Supabase rag_documents category constraint does not yet allow the "admin" category. Apply migration supabase/migrations/20261201000000_add_admin_rag_category.sql in Supabase SQL Editor.';
+  }
   if (isMissingRagSchemaError(err)) {
     return 'Role-Based RAG database tables are not yet initialized in Supabase. Apply migration supabase/migrations/20261130000000_role_based_rag_knowledge_base.sql in Supabase SQL Editor.';
   }
@@ -678,6 +688,7 @@ export async function listRagDocuments(
     doctors: 0,
     staff: 0,
     common: 0,
+    admin: 0,
   };
 
   try {
@@ -1166,9 +1177,104 @@ export async function deleteRagDocument(
 }
 
 /**
+ * Detects whether a Railway RAG reply is an ungrounded "I Don't Know" fallback.
+ */
+export function isUnhelpfulRagAnswer(answer: string | null | undefined): boolean {
+  const cleaned = (answer || '').trim();
+  if (!cleaned) return true;
+  return /^i\s+(?:don'?t|do\s+not)\s+know(?:\b|\s+based\s+on\s+the\s+provided\s+documents)?[\s.!]*$/i.test(
+    cleaned
+  );
+}
+
+/**
+ * Selects up to 2 focused category subsets strictly within `allowedCategories` when
+ * a multi-category Admin query (all 5 categories) suffers top-k crowding on Railway.
+ * NEVER introduces any category outside `allowedCategories`.
+ */
+export function resolveFocusedRagCategoryFallbacks(
+  question: string,
+  allowedCategories: RagCategory[],
+  retrievedChunks: RetrievedRagChunk[] = []
+): RagCategory[][] {
+  if (allowedCategories.length <= 2) {
+    return [];
+  }
+
+  const allowedSet = new Set<RagCategory>(allowedCategories);
+  const lower = (question || '').toLowerCase();
+  const scores = new Map<RagCategory, number>();
+  const bump = (cat: RagCategory, weight: number) => {
+    if (allowedSet.has(cat)) {
+      scores.set(cat, (scores.get(cat) || 0) + weight);
+    }
+  };
+
+  // 1. Domain cues from the question itself (strictly intersected with allowedCategories)
+  if (/\b(admin|administrator|governance|knowledge base|rag\b|role permissions|access permissions|dashboard analytics)\b/i.test(lower)) {
+    bump('admin', 3.0);
+  }
+  if (/\b(doctors?|physicians?|clinicians?|practitioners?|prescrib(?:e|ing)|clinical review)\b/i.test(lower)) {
+    bump('doctors', 2.5);
+  }
+  if (/\b(staff|nurses?|nursing|ward|shift|receptionist|care coordinator|triage desk)\b/i.test(lower)) {
+    bump('staff', 2.5);
+  }
+  if (/\b(patients?|appointments?|book(?:ing)?|portal|billing|copay|discharge|outpatient)\b/i.test(lower)) {
+    bump('patients', 2.0);
+  }
+  if (/\b(insurance|visiting hours|hospital guide|campus|parking|emergency|cafeteria|pharmacy|facilities|general hospital)\b/i.test(lower)) {
+    bump('common', 2.0);
+    if (/\b(insurance|billing|facilities)\b/i.test(lower)) {
+      bump('patients', 1.2);
+    }
+  }
+
+  // 2. Signals from our Supabase role-filtered hybrid retrieval chunks
+  for (const chunk of retrievedChunks.slice(0, 12)) {
+    const cat = normalizeRagCategory(chunk.category);
+    if (cat && allowedSet.has(cat)) {
+      bump(cat, Math.max(0.25, Number(chunk.similarity) || 0.25));
+    }
+  }
+
+  const ranked = Array.from(scores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([cat]) => cat)
+    .filter((cat) => allowedSet.has(cat));
+
+  const fallbacks: RagCategory[][] = [];
+  const seenKeys = new Set<string>();
+  const pushSubset = (subset: RagCategory[]) => {
+    const filtered = subset.filter((c) => allowedSet.has(c));
+    if (filtered.length === 0 || filtered.length >= allowedCategories.length) return;
+    const key = [...filtered].sort().join(',');
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      fallbacks.push(filtered);
+    }
+  };
+
+  for (const primary of ranked) {
+    if (fallbacks.length >= 2) break;
+    if (primary === 'common') {
+      pushSubset(['common']);
+    } else if (allowedSet.has('common')) {
+      pushSubset([primary, 'common']);
+    } else {
+      pushSubset([primary]);
+    }
+  }
+
+  return fallbacks;
+}
+
+/**
  * Role-Filtered Retrieval Engine:
- * Queries Supabase pgvector (match_rag_documents) or role-filtered FTS (search_rag_documents_by_role)
+ * Queries Supabase pgvector (match_rag_documents) AND role-filtered FTS (search_rag_documents_by_role)
  * strictly restricted to `allowedCategories` and `Active` documents BEFORE results are returned.
+ * Multi-category roles (e.g. Admin across 5 categories) use a wider candidate pool + hybrid vector/FTS
+ * merging so relevant chunks from any authorized category are not crowded out.
  */
 export async function retrieveAuthorizedRagChunks(
   client: SupabaseClient | null,
@@ -1181,46 +1287,99 @@ export async function retrieveAuthorizedRagChunks(
     return [];
   }
 
-  try {
-    // 1. Attempt pgvector cosine similarity search filtered strictly by allowedCategories
-    const queryEmb = await generateRealEmbeddings([question], railwayConfig);
-    if (queryEmb.success && queryEmb.embeddings && queryEmb.embeddings[0]) {
-      const { data: vecMatches, error: vecErr } = await client.rpc('match_rag_documents', {
-        query_embedding: `[${queryEmb.embeddings[0].join(',')}]`,
-        allowed_categories: allowedCategories,
-        match_count: matchCount,
-        match_threshold: 0.2,
-      });
+  const effectiveMatchCount =
+    allowedCategories.length > 2 ? Math.max(matchCount, allowedCategories.length * 3) : matchCount;
 
-      if (!vecErr && Array.isArray(vecMatches) && vecMatches.length > 0) {
-        return filterChunksByAuthorizedCategories(
-          vecMatches as RetrievedRagChunk[],
-          allowedCategories
-        );
+  try {
+    // Run pgvector cosine similarity search and role-filtered FTS in parallel
+    const [vecChunks, ftsChunks] = await Promise.all([
+      (async (): Promise<RetrievedRagChunk[]> => {
+        try {
+          const queryEmb = await generateRealEmbeddings([question], railwayConfig);
+          if (queryEmb.success && queryEmb.embeddings && queryEmb.embeddings[0]) {
+            const { data: vecMatches, error: vecErr } = await client.rpc('match_rag_documents', {
+              query_embedding: `[${queryEmb.embeddings[0].join(',')}]`,
+              allowed_categories: allowedCategories,
+              match_count: effectiveMatchCount,
+              match_threshold: 0.2,
+            });
+
+            if (!vecErr && Array.isArray(vecMatches) && vecMatches.length > 0) {
+              return filterChunksByAuthorizedCategories(
+                vecMatches as RetrievedRagChunk[],
+                allowedCategories
+              );
+            }
+          }
+        } catch (err: any) {
+          console.warn('[Role-Based RAG] Vector retrieval notice:', err?.message || err);
+        }
+        return [];
+      })(),
+      (async (): Promise<RetrievedRagChunk[]> => {
+        try {
+          const { data: ftsMatches, error: ftsErr } = await client.rpc(
+            'search_rag_documents_by_role',
+            {
+              query_text: question,
+              allowed_categories: allowedCategories,
+              match_count: effectiveMatchCount,
+            }
+          );
+
+          if (!ftsErr && Array.isArray(ftsMatches) && ftsMatches.length > 0) {
+            const normalized = ftsMatches.map((row: any) => ({
+              chunk_id: row.chunk_id,
+              document_id: row.document_id,
+              category: row.category as RagCategory,
+              title: row.title,
+              file_name: row.file_name,
+              chunk_index: row.chunk_index,
+              content: row.content,
+              metadata: row.metadata || {},
+              similarity: Number(row.rank || 0),
+            }));
+            return filterChunksByAuthorizedCategories(normalized, allowedCategories);
+          }
+        } catch (err: any) {
+          console.warn('[Role-Based RAG] FTS retrieval notice:', err?.message || err);
+        }
+        return [];
+      })(),
+    ]);
+
+    if (vecChunks.length === 0 && ftsChunks.length === 0) {
+      return [];
+    }
+
+    if (vecChunks.length === 0) {
+      return ftsChunks.slice(0, effectiveMatchCount);
+    }
+
+    // Merge pgvector + FTS matches by chunk_id, giving a small bounded lexical boost for exact keyword hits
+    const mergedById = new Map<string, RetrievedRagChunk>();
+    for (const chunk of vecChunks) {
+      mergedById.set(chunk.chunk_id, { ...chunk });
+    }
+    for (const fts of ftsChunks) {
+      const existing = mergedById.get(fts.chunk_id);
+      const lexicalBoost = Math.min(0.15, Math.max(0.03, Number(fts.similarity) * 0.25));
+      if (existing) {
+        existing.similarity = Number((existing.similarity + lexicalBoost).toFixed(4));
+      } else {
+        mergedById.set(fts.chunk_id, {
+          ...fts,
+          similarity: Number(Math.min(0.65, Math.max(0.22, Number(fts.similarity) + 0.2)).toFixed(4)),
+        });
       }
     }
 
-    // 2. Role-filtered full-text search fallback (still strictly enforced by allowed_categories + Active)
-    const { data: ftsMatches, error: ftsErr } = await client.rpc('search_rag_documents_by_role', {
-      query_text: question,
-      allowed_categories: allowedCategories,
-      match_count: matchCount,
-    });
+    const merged = filterChunksByAuthorizedCategories(
+      Array.from(mergedById.values()),
+      allowedCategories
+    ).sort((a, b) => b.similarity - a.similarity);
 
-    if (!ftsErr && Array.isArray(ftsMatches) && ftsMatches.length > 0) {
-      const normalized = ftsMatches.map((row: any) => ({
-        chunk_id: row.chunk_id,
-        document_id: row.document_id,
-        category: row.category as RagCategory,
-        title: row.title,
-        file_name: row.file_name,
-        chunk_index: row.chunk_index,
-        content: row.content,
-        metadata: row.metadata || {},
-        similarity: Number(row.rank || 0),
-      }));
-      return filterChunksByAuthorizedCategories(normalized, allowedCategories);
-    }
+    return merged.slice(0, effectiveMatchCount);
   } catch (err: any) {
     console.warn('[Role-Based RAG] Role-filtered retrieval check notice:', err?.message || err);
   }

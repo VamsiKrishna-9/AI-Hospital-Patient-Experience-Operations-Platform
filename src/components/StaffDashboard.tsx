@@ -19,7 +19,7 @@ import {
   Calendar,
 } from 'lucide-react';
 import { AuthUser, HospitalRole } from '../types/auth';
-import { AiHospitalAssistantLauncher } from './AiHospitalAssistantLauncher';
+import { StaffAiAssistantLauncher } from './chatbots/StaffAiAssistant';
 
 interface StaffDashboardProps {
   user?: AuthUser | null;
@@ -1444,8 +1444,8 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ user, onLogout }
         </div>
       )}
 
-      {/* Floating AI Hospital Assistant Launcher */}
-      <AiHospitalAssistantLauncher user={user} />
+      {/* Floating Dedicated Staff AI Assistant Launcher */}
+      <StaffAiAssistantLauncher user={user} />
     </div>
   );
 };

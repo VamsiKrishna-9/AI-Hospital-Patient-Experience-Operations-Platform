@@ -18,6 +18,7 @@ import { AuthCallback } from './components/AuthCallback';
 import { GoogleOnboardingScreen } from './components/GoogleOnboardingScreen';
 import { patientService } from './services/patientService';
 import { authService } from './services/authService';
+import { aiChatService } from './services/aiChatService';
 import { AiHospitalAssistantLauncher } from './components/AiHospitalAssistantLauncher';
 
 export default function App() {
@@ -67,9 +68,13 @@ export default function App() {
       setSelectedRole(assignedRole);
     }
     if (extra?.user) {
+      const nextRole = (extra.user.role ? String(extra.user.role).toLowerCase() : 'patient') as HospitalRole;
+      if (activeUser && (activeUser.id !== extra.user.id || activeUser.role !== nextRole)) {
+        aiChatService.clearAllClientChatState();
+      }
       setActiveUser({
         ...extra.user,
-        role: (extra.user.role ? String(extra.user.role).toLowerCase() : 'patient') as HospitalRole,
+        role: nextRole,
       });
     }
     if (extra?.onboardingData) {
@@ -101,6 +106,7 @@ export default function App() {
   const handleLogout = () => {
     authService.clearSession();
     patientService.clearSession();
+    aiChatService.clearAllClientChatState();
     setActiveUser(null);
     setScreen('login');
     setSelectedRole('patient');
@@ -238,8 +244,8 @@ export default function App() {
         </div>
       </main>
 
-      {/* Floating AI Hospital Assistant Launcher for Guests & Visitors */}
-      <AiHospitalAssistantLauncher user={activeUser} />
+      {/* Floating Public Guest AI Assistant Launcher for Unauthenticated Visitors */}
+      <AiHospitalAssistantLauncher user={null} assistantRole="guest" />
     </div>
   );
 }

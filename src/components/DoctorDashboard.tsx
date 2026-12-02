@@ -25,7 +25,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AuthUser, HospitalRole } from '../types/auth';
-import { AiHospitalAssistantLauncher } from './AiHospitalAssistantLauncher';
+import { DoctorAiAssistantLauncher } from './chatbots/DoctorAiAssistant';
 
 interface DoctorDashboardProps {
   user?: AuthUser | null;
@@ -695,8 +695,8 @@ export const DoctorDashboard: React.FC<DoctorDashboardProps> = ({ user, onLogout
         )}
       </main>
 
-      {/* Floating AI Hospital Assistant Launcher */}
-      <AiHospitalAssistantLauncher user={user} />
+      {/* Floating Dedicated Doctor AI Assistant Launcher */}
+      <DoctorAiAssistantLauncher user={user} />
     </div>
   );
 };

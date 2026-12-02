@@ -16,7 +16,7 @@
 import { HospitalRole } from '../types/auth';
 import { authService } from './authService';
 
-export type KnowledgeBaseCategoryId = 'patients' | 'doctors' | 'staff' | 'common';
+export type KnowledgeBaseCategoryId = 'patients' | 'doctors' | 'staff' | 'common' | 'admin';
 export type SupportedDocumentFileType = 'PDF' | 'DOCX';
 export type DocumentProcessingStatus = 'Pending' | 'Processing' | 'Active' | 'Failed';
 
@@ -127,6 +127,16 @@ export const KNOWLEDGE_BASE_FOLDERS: readonly KnowledgeBaseFolder[] = [
     topics: ['Hospital information', 'Appointment policies', 'Consultation info', 'Shared policies'],
     targetRoles: ['patient', 'doctor', 'staff', 'admin'],
     storagePrefix: 'common/',
+  },
+  {
+    id: 'admin',
+    name: 'Admin',
+    shortLabel: 'Admin',
+    description:
+      'Hospital governance policies, administrative scope, executive SOPs, RBAC documentation, and RAG management guides. Accessible exclusively to Admins.',
+    topics: ['Admin scope & governance', 'Hospital policies', 'RBAC & compliance', 'Operations manuals'],
+    targetRoles: ['admin'],
+    storagePrefix: 'admin/',
   },
 ] as const;
 
@@ -258,6 +268,7 @@ export async function getDocumentsByCategory(
     doctors: 0,
     staff: 0,
     common: 0,
+    admin: 0,
   };
 
   try {

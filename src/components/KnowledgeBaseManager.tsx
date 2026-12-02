@@ -54,6 +54,7 @@ const FOLDER_ICONS: Record<KnowledgeBaseCategoryId, React.ReactNode> = {
   doctors: <Stethoscope size={20} />,
   staff: <ClipboardList size={20} />,
   common: <Globe size={20} />,
+  admin: <ShieldCheck size={20} />,
 };
 
 const PROCESSING_STATUS_OPTIONS: Array<'All' | DocumentProcessingStatus> = [
@@ -84,6 +85,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({
     doctors: 0,
     staff: 0,
     common: 0,
+    admin: 0,
   });
 
   const [documents, setDocuments] = useState<KnowledgeBaseDocument[]>([]);
@@ -313,7 +315,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({
                 Knowledge Base (RAG)
               </h1>
               <p className="text-sm text-[#526581] leading-relaxed">
-                Manage PDF and DOCX documents across four role-scoped folders. The MediAI Assistant automatically filters vector retrieval by each user's verified server-side role.
+                Manage PDF and DOCX documents across role-scoped folders (Patients, Doctors, Staff, Common, and Admin). The MediAI Assistant automatically filters vector retrieval by each user's verified server-side role.
               </p>
             </div>
 
@@ -539,7 +541,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({
                   <span className="font-semibold text-[#172B4D]">Staff:</span> Staff + Common
                 </div>
                 <div>
-                  <span className="font-semibold text-[#172B4D]">Admin:</span> All 4 Categories
+                  <span className="font-semibold text-[#172B4D]">Admin:</span> All Categories (incl. Admin)
                 </div>
               </div>
             </div>

@@ -43,7 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import { AuthUser, HospitalRole } from '../types/auth';
-import { AiHospitalAssistantLauncher } from './AiHospitalAssistantLauncher';
+import { AdminAiAssistantLauncher } from './chatbots/AdminAiAssistant';
 import { KnowledgeBaseManager } from './KnowledgeBaseManager';
 import {
   adminService,
@@ -3499,8 +3499,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
         </div>
       )}
 
-      {/* Floating AI Hospital Assistant Launcher */}
-      <AiHospitalAssistantLauncher user={user} />
+      {/* Floating Dedicated Admin AI Assistant Launcher */}
+      <AdminAiAssistantLauncher user={user} />
     </div>
   );
 };
