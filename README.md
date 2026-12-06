@@ -1,560 +1,675 @@
-# MediAI — Hospital Patient Experience & Operations Platform
+# MediAI — Hospital Patient Experience & Clinical Operations Platform
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-7.0-blue.svg)](https://www.typescriptlang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178c6.svg)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-19.0-61dafb.svg)](https://react.dev/)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4.0-38bdf8.svg)](https://tailwindcss.com/)
-[![Express](https://img.shields.io/badge/Express-4.21-lightgrey.svg)](https://expressjs.com/)
-[![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL_%26_Auth-3ecf8e.svg)](https://supabase.com/)
-[![Google Gen AI](https://img.shields.io/badge/Gemini-3.8_Flash-orange.svg)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/Tests-40_Passing_(100%25)-success.svg)](https://nodejs.org/api/test.html)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4.3-38bdf8.svg)](https://tailwindcss.com/)
+[![Express](https://img.shields.io/badge/Express-4.21-404d59.svg)](https://expressjs.com/)
+[![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL_%2B_pgvector_%2B_Auth-3ecf8e.svg)](https://supabase.com/)
+[![Railway RAG](https://img.shields.io/badge/Railway-Advanced_RAG_API-7c3aed.svg)](https://railway.app/)
+[![Tests](https://img.shields.io/badge/Tests-89_Automated_Tests-success.svg)](https://nodejs.org/api/test.html)
 
-**MediAI** is an intelligent, full-stack hospital patient experience and clinical operations platform. It unifies patient access, appointment scheduling, electronic health records (EHR), clinical workflows, staff operational management, and hospital telemetry into a single, cohesive system.
-
-Built on modern cloud standards and the Medallion Data Architecture, MediAI bridges legacy hospital databases with modern web-based clinical interfaces, robust PostgreSQL Row Level Security (RLS), real-time scheduling controls, and an intelligent **AI Hospital Assistant** grounded in verified clinical knowledge and emergency safety guardrails.
+**MediAI** is an intelligent, full-stack hospital patient experience and clinical operations platform. It unifies patient self-service access, conflict-free appointment scheduling, electronic health records (EHR), physician clinical workflows, nursing and ward operations, executive hospital analytics, **Admin-managed Role-Based RAG Knowledge Base**, and **four distinct role-specific AI chatbots** powered by a **Hybrid RAG + Live Supabase Silver Database** architecture.
 
 ---
 
 ## Table of Contents
 
-- [Key Objectives](#key-objectives)
-- [System Architecture](#system-architecture)
-- [User Roles & Implemented Features](#user-roles--implemented-features)
-- [Date-Filtered Admin Dashboard (Phase 1)](#date-filtered-admin-dashboard-phase-1)
-- [AI Hospital Assistant & Clinical Safety Architecture](#ai-hospital-assistant--clinical-safety-architecture)
-- [Unified Authentication & Security Architecture](#unified-authentication--security-architecture)
-- [Medallion Architecture & Canonical Silver Schema](#medallion-architecture--canonical-silver-schema)
-- [Supabase Database & Security Model](#supabase-database--security-model)
-- [Environment Configuration](#environment-configuration)
-- [Local Development & Testing](#local-development--testing)
-- [Recent Pull Requests & Feature Changelog](#recent-pull-requests--feature-changelog)
-- [Current Project Status — October 29, 2026](#current-project-status--october-29-2026)
-- [Deployment & GitHub Publishing](#deployment--github-publishing)
-- [License & Compliance Notice](#license--compliance-notice)
+1. [Project Overview & Objectives](#1-project-overview--objectives)
+2. [Complete Technology Stack](#2-complete-technology-stack)
+3. [System Architecture](#3-system-architecture)
+4. [Bronze, Silver, Gold Medallion Data Architecture](#4-bronze-silver-gold-medallion-data-architecture)
+5. [Supabase PostgreSQL Integration & Authentication](#5-supabase-postgresql-integration--authentication)
+6. [JWT Authentication & Role-Based Access Control (RBAC)](#6-jwt-authentication--role-based-access-control-rbac)
+7. [Four Role-Specific Operational Dashboards](#7-four-role-specific-operational-dashboards)
+8. [Role-Specific AI Chatbots & Conversation Isolation](#8-role-specific-ai-chatbots--conversation-isolation)
+9. [Advanced RAG Architecture (LangChain, FAISS, pgvector, Embeddings & Groq/Gemini)](#9-advanced-rag-architecture-langchain-faiss-pgvector-embeddings--groqgemini)
+10. [Railway Advanced RAG API Integration](#10-railway-advanced-rag-api-integration)
+11. [Hybrid RAG: Document Retrieval + Live Supabase Silver Queries](#11-hybrid-rag-document-retrieval--live-supabase-silver-queries)
+12. [Admin Knowledge Base Document Management](#12-admin-knowledge-base-document-management)
+13. [Database Tables & Relationships](#13-database-tables--relationships)
+14. [API Endpoints](#14-api-endpoints)
+15. [Installation & Environment Configuration](#15-installation--environment-configuration)
+16. [Deployment Architecture](#16-deployment-architecture)
+17. [Project Folder Structure](#17-project-folder-structure)
+18. [Future Enhancements](#18-future-enhancements)
+19. [License & Compliance Notice](#license--compliance-notice)
 
 ---
 
-## Key Objectives
+## 1. Project Overview & Objectives
 
-1. **Patient Empowerment**: Seamless self-service booking, consultation history, lab telemetry review, prescription tracking, multi-dimensional feedback submission, and 24/7 intelligent patient guidance through the AI Hospital Assistant.
-2. **Clinical Operational Integrity**: Conflict-free scheduling with database-enforced exclusion constraints, clinical shift management, and strict separation of patient clinical narratives across dedicated role workspaces.
-3. **Medical Safety & Emergency Escalation**: Automated detection of acute clinical symptoms (chest pain, stroke, severe trauma) with immediate escalation directives to 911 / Emergency Services.
-4. **Enterprise Security & Governance**: Strict multi-tenant role-based access control (RBAC), Supabase Auth with custom service-role isolation, generated clinical IDs (`P######`, `D######`, `S######`), and PostgreSQL Row-Level Security (RLS) guaranteeing that patients and providers only access authorized records.
-5. **Data Continuity & Schema Parity**: Clean, bidirectional alignment between canonical MySQL enterprise warehouse datasets (`hospital_db`) and Supabase PostgreSQL.
+MediAI bridges hospital enterprise datasets with modern cloud-native clinical web interfaces and role-isolated AI assistance.
+
+### Core Objectives
+1. **Patient Empowerment**: Provide patients with self-service appointment booking, clinical encounter history, diagnostic lab telemetry, prescription tracking, multi-dimensional care feedback, and a dedicated **Patient AI Assistant**.
+2. **Clinical Operational Integrity**: Enforce conflict-free scheduling with PostgreSQL triggers and strict hospital timezone (`Asia/Kolkata`) slot validation, physician consult agendas, electronic lab sign-off, ward bed coordination, and staff-to-doctor shift assignments.
+3. **Executive Hospital Intelligence**: Deliver a date-filtered Admin Command Center with live KPIs, department breakdowns, feedback sentiment analytics, workforce roster mapping, and an immutable role-governance audit ledger.
+4. **Role-Isolated Hybrid AI**: Deliver four genuinely separate AI chatbot experiences (**Patient AI**, **Doctor AI**, **Staff AI**, **Admin AI**) backed by per-account isolated conversation histories, role-filtered RAG knowledge retrieval, and real-time Supabase Silver database counts.
+5. **Enterprise Security & Governance**: Enforce server-side JWT verification, strict RBAC middleware, PostgreSQL Row-Level Security (RLS) across clinical, RAG, and conversation tables, concurrency-safe hospital ID allocation (`P`, `D`, `S` prefixes), and private storage for hospital documents.
 
 ---
 
-## System Architecture
+## 2. Complete Technology Stack
 
-MediAI is engineered as a unified full-stack application using Vite and Express:
-
-```
-┌─────────────────────────────────────────────────────────────────────────────────────────┐
-│                                    Client Interface                                     │
-│   React 19 SPA • Tailwind CSS v4 • Lucide React • Motion                               │
-│   - Patient, Doctor, Staff & Admin Operational Workspaces                               │
-│   - AI Hospital Assistant Launcher (FAB) & Dedicated Chat Window                        │
-│   - Custom Brand SVG: AiHospitalAssistantLogo                                          │
-└────────────────────────────────────────────┬────────────────────────────────────────────┘
-                                             │ HTTP / JSON (Port 3000)
-┌────────────────────────────────────────────▼────────────────────────────────────────────┐
-│                              Backend API Server (`server.ts`)                            │
-│  Express 4.21 • TSX Runtime • Vite Dev Middleware                                       │
-│  - Strict IANA Hospital Timezone Validation (`Asia/Kolkata`)                             │
-│  - Conflict Prevention & Slot Boundary Checks                                           │
-│  - Concurrency-Safe Atomic Hospital ID Allocator (`P`, `D`, `S` prefixes)               │
-│  - AI Hospital Assistant Chat Engine (`POST /api/ai/chat`)                              │
-│    ├─ Primary: Google Gen AI SDK (`gemini-3.8-flash`)                                   │
-│    └─ Resilient Grounded Fallback: 10 Specialties, 4 Branches, Visiting Hours           │
-│  - Emergency Safety Detection (Acute Symptom Advisory)                                  │
-│  - User Preferences API (`GET/POST /api/user/preferences`)                              │
-│  - Supabase Service-Role Admin & Auth Broker                                            │
-└──────────────────────────────┬──────────────────────────────────────────┬───────────────┘
-                               │                                          │
-                   Admin/Service-Role Client                       Public Anon Client
-                               │                                          │
-┌──────────────────────────────▼──────────────────────────────────────────▼───────────────┐
-│                                Supabase Managed Cloud                                   │
-│  ┌─────────────────────────┐                 ┌───────────────────────────────────────┐  │
-│  │      Supabase Auth      │                 │          PostgreSQL Database          │  │
-│  │   `auth.users` Store    │◄───────────────►│  Row-Level Security (RLS)             │  │
-│  └─────────────────────────┘                 │  PL/pgSQL Triggers & Sequences        │  │
-│                                              │  Canonical Silver Tables (10 Entities)│  │
-│                                              │  `app_users.preferences` JSONB Column │  │
-│                                              └───────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Technology Stack
-
-| Layer | Technologies |
+| Layer | Technologies & Packages |
 | :--- | :--- |
-| **Frontend Framework** | React 19.0, TypeScript 7.0 |
-| **Build & Tooling** | Vite 8.3, TSX (TypeScript Execute) |
-| **Styling & Motion** | Tailwind CSS v4.0, Motion (Framer Motion engine) |
-| **Iconography & Visuals** | Lucide React, Custom Medical Robot SVG Vector Logo |
-| **Backend API** | Node.js (v22 LTS), Express 4.21 |
-| **Database & Identity** | Supabase PostgreSQL 15+, Supabase Auth (`@supabase/supabase-js` v2.118) |
-| **AI Integration** | Google Gen AI SDK (`@google/genai` v2.4.0) with Gemini 3.8 Flash model |
-| **Testing** | Node.js Native Test Runner (`tsx --test`) |
+| **Frontend Framework** | React 19.0, TypeScript 7.0, Vite 8.3 |
+| **Styling & Animation** | Tailwind CSS v4.3 (`@tailwindcss/vite`), Motion (`motion` v12.23), Lucide React (`lucide-react`) |
+| **Backend Server** | Node.js (v22 LTS), Express 4.21, TSX (`tsx` v4.21) with integrated Vite dev middleware |
+| **Database & Vector Store** | Supabase PostgreSQL 15+ with `pgvector` extension, Full-Text Search (`tsvector` GIN), PL/pgSQL RPCs & Triggers |
+| **Authentication & Security** | Supabase Auth (`@supabase/supabase-js` v2.118), JWT Bearer Tokens, Google OAuth, `bcryptjs`, PostgreSQL RLS |
+| **Document Storage & Parsing** | Supabase Private Storage (`rag-documents` bucket), `multer` (25 MB limit), `pdf-parse` v2 (PDF), `mammoth` (DOCX) |
+| **Advanced RAG Microservice** | External Railway FastAPI service utilizing LangChain, FAISS / Supabase `pgvector`, `sentence-transformers/all-MiniLM-L6-v2` (384-dim embeddings), and Groq LLM |
+| **Embedding & AI SDKs** | Railway `/api/rag/embed` (primary 384-dim embeddings), Google Gen AI SDK (`@google/genai` v2.4.0, optional Gemini `text-embedding-004` fallback) |
+| **Testing & Quality** | Node.js Native Test Runner (`tsx --test`, 89 tests across 7 suites), TypeScript Compiler (`tsc --noEmit`) |
 
 ---
 
-## User Roles & Implemented Features
+## 3. System Architecture
 
-MediAI provides specialized operational workspaces for four distinct hospital roles with strict role isolation (no cross-acting or confusing role-switching):
+MediAI runs as a unified full-stack Vite + Express server (`server.ts` on port `3000`) acting as the secure authentication broker, clinical API gateway, hybrid AI router, and document ingestion pipeline between the React SPA, Supabase Cloud, and the external Railway Advanced RAG service.
 
-### 1. Patient (`patient`) — `PatientDashboard.tsx`
-- **Interactive Patient Portal**: Real-time overview of current care journey, upcoming consultations, care team, and clinical records.
-- **AI Hospital Assistant Integration**: 24/7 floating assistant with one-click quick actions to book appointments, inspect labs, check visiting hours, or view prescriptions. Users can also configure or remove the assistant non-destructively.
-- **Appointment Booking Wizard**: Multi-step booking engine with doctor specialty filters, clinic slot selection (08:00–18:00 standard clinic slots), channel selection (`Online`, `In-Person`, `Emergency`), and priority designation (`Low`, `Medium`, `High`, `Urgent`).
-- **Electronic Medical Records (EMR)**:
-  - **Clinical Encounters**: Comprehensive records of diagnoses, symptoms, vitals, and treatment plans.
-  - **Prescription Tracker**: Active and past medications, dosages, frequencies, routes, refills, and prescribed duration.
-  - **Diagnostic Lab Telemetry**: Laboratory reports, reference range flags (`Normal`, `Abnormal`, `Critical`), and status tracking.
-- **Patient Experience Feedback**: 6 distinct evaluation dimensions (1–5 scale):
-  - Overall Rating, Doctor Rating, Staff Rating, Wait Time Rating, Cleanliness Rating, Recommendation Likelihood (`likely_to_recommend`).
-  - Qualitative comments and automated sentiment categorization (`Positive`, `Neutral`, `Negative`).
+```mermaid
+flowchart TB
+    subgraph Client["Client SPA (React 19 + Tailwind CSS v4 + Motion)"]
+        AuthUI["Unified Login / Signup / Google OAuth"]
+        PD["Patient Dashboard<br/>+ Patient AI Assistant"]
+        DD["Doctor Dashboard<br/>+ Doctor AI Assistant"]
+        SD["Staff Dashboard<br/>+ Staff AI Assistant"]
+        AD["Admin Dashboard<br/>+ Admin AI Assistant<br/>+ KB Manager"]
+    end
 
-### 2. Doctor / Physician (`doctor`) — `DoctorDashboard.tsx`
-- **Clinical Consult Agenda**: Daily consultation schedule, patient arrival status, consult room assignment, and chief complaints.
-- **Inpatient Ward Rounds**: Direct clinical visibility into admitted patients (Cardiology & Intensive Care Units), bed numbers, length of stay, acuity levels, real-time vitals, and current care plans.
-- **Diagnostic Lab Review & Sign-Off**: Electronic review queue for pending lab investigations (Troponin-I, Lipid Panels, HbA1c, CBC) with one-click clinical sign-off and abnormal value flagging.
-- **Encounter Documentation & E-Prescriptions**: Modal authoring workflow for clinical notes, diagnostic codes, prescription dosages, routes, frequencies, and follow-up orders.
-- **Public Directory Integration**: Managed doctor profile published via `public.silver_doctors_public`.
+    subgraph Express["Express API Server (server.ts · Node.js + TSX · Port 3000)"]
+        AuthMW["JWT Auth & RBAC Middleware<br/>(authenticateToken · require*Role)"]
+        ClinicalAPI["Clinical, Booking, Ward &<br/>Admin Analytics Endpoints"]
+        HybridRouter["Hybrid AI Router (POST /api/ai/chat)<br/>Intent Classifier · Live DB · RAG Proxy"]
+        ConvStore["Conversation Ownership Store<br/>(/api/ai/conversations*)"]
+        Ingest["Admin RAG Ingestion Pipeline<br/>(Multer · pdf-parse · mammoth · Chunking)"]
+    end
 
-### 3. Clinical Staff & Nursing (`staff`) — `StaffDashboard.tsx`
-- **Ward 4B Bed Management Grid**: Interactive 32-bed spatial matrix across West and North wings with dynamic status controls (`Occupied`, `Available`, `Cleaning`, `Reserved`), assigned nurses, and oxygen delivery modes (`Room Air`, `High-Flow Nasal Cannula`, `Ventilator`).
-- **Triage Intake Queue**: Emergency Severity Index (ESI Levels 1–5) triage prioritization list with chief complaints, wait durations, acuity badges, and bed assignment workflows.
-- **Vitals Telemetry Logging**: Nursing modal for recording heart rate, blood pressure, SpO2, and body temperature with automated abnormal threshold alerts.
-- **Shift & Department Coordination**: Shift schedules (`Morning`, `Afternoon`, `Night`), ward assignments, and duty handoff notes.
+    subgraph Supabase["Supabase Managed Cloud"]
+        SupaAuth["Supabase Auth<br/>(auth.users · JWT · Google SSO)"]
+        SupaDB["PostgreSQL 15+ & pgvector<br/>Silver Tables · app_users<br/>rag_documents · rag_document_chunks<br/>ai_conversations · ai_conversation_messages"]
+        SupaStore["Private Storage Bucket<br/>(rag-documents)"]
+    end
 
-### 4. Hospital Administrator (`admin`) — `AdminDashboard.tsx`
-- **Executive Operations Dashboard**: High-level telemetry tracking bed occupancy rate (84%), average wait times (14.2 min), patient satisfaction score (4.8/5.0), and active provider counts.
-- **Departmental Capacity Matrix**: Real-time breakdown of total vs. occupied beds and on-duty physicians across Cardiology, Neurology, Emergency, Orthopedics, and Oncology.
-- **User Governance & Access Control**: Centralized administrative directory of all hospital accounts (`/api/admin/users`), dynamic role reassignment (`/api/admin/users/update-role`), and clinical identifier preservation.
-- **Immutable Audit Ledger**: Real-time audit log viewer (`/api/admin/audit-logs`) tracking every administrative role transition, acting administrator, timestamp, reason, and database commit status.
+    subgraph Railway["Railway Advanced RAG Microservice (FastAPI)"]
+        RagChat["POST /api/rag/chat<br/>LangChain · FAISS / pgvector · Groq LLM"]
+        RagEmbed["POST /api/rag/embed<br/>all-MiniLM-L6-v2 (384-dim)"]
+        RagSession["DELETE /api/rag/session/:id"]
+    end
+
+    Client -- "HTTPS / JSON + Bearer JWT" --> AuthMW
+    AuthMW --> ClinicalAPI
+    AuthMW --> HybridRouter
+    AuthMW --> ConvStore
+    AuthMW --> Ingest
+
+    AuthMW -- "Token Verification" --> SupaAuth
+    ClinicalAPI -- "Service-Role SQL" --> SupaDB
+    ConvStore -- "Owner + Role Scoped SQL" --> SupaDB
+    HybridRouter -- "Live Silver Queries + match_rag_documents" --> SupaDB
+    Ingest -- "Upload PDF/DOCX" --> SupaStore
+    Ingest -- "Persist Metadata & Chunks" --> SupaDB
+    Ingest -- "Bearer RAG_API_KEY" --> RagEmbed
+    HybridRouter -- "Bearer RAG_API_KEY<br/>(role + allowed_categories)" --> RagChat
+    ConvStore -- "Cleanup Session" --> RagSession
+    RagChat -- "match_rag_documents RPC" --> SupaDB
+```
 
 ---
 
-## Date-Filtered Admin Dashboard (Phase 1)
+## 4. Bronze, Silver, Gold Medallion Data Architecture
 
-Integrating functionality inspired by the hospital system's Power BI Admin Dashboard, MediAI provides a unified, date-filtered operational command center directly in `AdminDashboard.tsx` adhering to MediAI's signature dark navy background, teal/cyan accents, and responsive layout:
+MediAI follows the **Medallion Data Architecture** to separate raw historical ingestion schemas from operational clinical records and executive analytics.
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        MediAI Date-Filtered Admin Command Center                       │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│  [Date Picker: 2026-09-29]  [Today]  [Latest Ops: 2026-09-30]  [< Day >]  [Refresh ⟳]   │
-│  Hospital Timezone: Asia/Kolkata (IST)                                                 │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐  ┌─────────────────┐ │
-│  │  Patient Visits  │  │  Doctors on Duty │  │   Staff Present  │  │Total Appts (49) │ │
-│  │        43        │  │       120        │  │       104        │  │   49 Bookings   │ │
-│  │ silver_encounters│  │appts & assignments│  │silver_staff_asgn │  │silver_appoint   │ │
-│  └──────────────────┘  └──────────────────┘  └──────────────────┘  └─────────────────┘ │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│  ┌─────────────────────────────────────────┐  ┌──────────────────────────────────────┐ │
-│  │   Appointments by Department (Bar Chart)│  │ Appointment Status Distribution      │ │
-│  │   - Child Specialist: 5 appts (10.2%)   │  │ [======== Completed: 67.3% (33)    ]│ │
-│  │   - Internal Medicine: 5 appts (10.2%)  │  │ [===      Scheduled: 14.3% (7)     ]│ │
-│  │   - Orthopedic Surgery: 4 appts (8.2%)  │  │ [==       Cancelled: 10.2% (5)     ]│ │
-│  │   - Emergency Medicine: 4 appts (8.2%)  │  │ [==       No Show:    8.2% (4)     ]│ │
-│  └─────────────────────────────────────────┘  └──────────────────────────────────────┘ │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│  ┌───────────────────────────────────────────────────────────────────────────────────┐ │
-│  │               7-Day Patient Visits & Appointments Comparative Trend               │ │
-│  │      [Visits: 43 | Appts: 49] on Selected Date • Click column to switch date      │ │
-│  └───────────────────────────────────────────────────────────────────────────────────┘ │
-└────────────────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph Bronze["Bronze Layer (Enterprise Source Specification)"]
+        B1["MySQL hospital_db<br/>9 Raw Bronze Tables:<br/>bronze_patients, bronze_doctors,<br/>bronze_staff, bronze_appointments,<br/>bronze_encounters, bronze_prescriptions,<br/>bronze_lab_results, bronze_feedback,<br/>bronze_staff_assignment"]
+    end
+
+    subgraph Silver["Silver Layer (Live Supabase PostgreSQL)"]
+        S1["Identity & Governance:<br/>auth.users ↔ public.app_users"]
+        S2["9 Canonical Silver Entities:<br/>silver_patients, silver_doctors,<br/>silver_staff, silver_appointments,<br/>silver_encounters, silver_prescriptions,<br/>silver_lab_results, silver_feedback,<br/>silver_staff_assignment"]
+        S3["AI & Knowledge Layer:<br/>rag_documents, rag_document_chunks,<br/>ai_conversations, ai_conversation_messages"]
+    end
+
+    subgraph Gold["Gold Layer (Aggregated Analytics & Intelligence)"]
+        G1["Live API Aggregations (Implemented):<br/>Date-Filtered Admin KPIs (Asia/Kolkata)<br/>Department Volume · Status Distribution<br/>7-Day Trends · Feedback Sentiment"]
+        G2["Planned BI Views (Roadmap):<br/>gold_hospital_operations_kpis<br/>Power BI DirectQuery Integration"]
+    end
+
+    Bronze -- "Cleansing, Typing & Schema Alignment<br/>(mysql_hospital_db_read_only_inventory.sql)" --> Silver
+    Silver -- "Server-Side Aggregations &<br/>Live Hybrid RAG Counts" --> Gold
 ```
 
-### 1. Key Metrics & Data Sources
+### Layer Breakdown
+- **Bronze Layer (Cataloged Enterprise Source)**: Defined in `src/types/auth.ts` (`BRONZE_TABLES`) and audited via `mysql_hospital_db_read_only_inventory.sql`. Preserves the 9 raw MySQL `hospital_db` ingestion tables without exposing direct MySQL connections to browsers.
+- **Silver Layer (Live Production Database)**: Hosted in Supabase PostgreSQL (`supabase/migrations/20261017000000_medi_ai_canonical_migration.sql` and `20261023000000_canonical_silver_schema_alignment.sql`). Houses validated, typed, RLS-protected clinical tables powering all four dashboards and live Hybrid RAG queries.
+- **Gold Layer (Operational Analytics)**: Currently served via real-time server-side aggregations in `/api/admin/dashboard-stats`, `/api/admin/daily-analytics`, `/api/admin/feedback-analytics`, and `/api/admin/roster` (strictly resolved in `Asia/Kolkata`), with Power BI DirectQuery views planned for future BI reporting.
 
-| Dashboard Metric | Data Source (Canonical Silver Table) | Calculation Methodology |
+### Verified Canonical Silver Dataset Scale
+| Canonical Table | Verified Live Rows | Primary Operational Role |
+| :--- | :---: | :--- |
+| `silver_patients` | **95,085+** | Patient Portal identity mapping, demographics, EMR access |
+| `silver_doctors` | **1,383+** | Booking Wizard directory, physician profiles, specialty lookup (43 specialties) |
+| `silver_staff` | **8,796+** | Inpatient ward operations, nurse shifts, clinical roster management |
+| `silver_appointments` | **634+** | Physician consult agenda, patient booking calendar, check-in tracking |
+| `silver_encounters` | **158,398+** | Clinical notes, diagnoses, inpatient visits, discharge summaries |
+| `silver_prescriptions` | **279,790+** | Medication orders, dosages, durations, refill status |
+| `silver_lab_results` | **326,714+** | Diagnostic lab queue, abnormal flags, physician sign-off |
+| `silver_feedback` | **127,828+** | Multi-dimensional patient satisfaction & wait-time sentiment analytics |
+| `silver_staff_assignment` | **14-Column Contract** | Clinical shift and doctor-to-staff operational assignment ledger |
+| `app_users` | **Active** | 1:1 linked platform identity, RBAC roles, `preferences` JSONB |
+
+---
+
+## 5. Supabase PostgreSQL Integration & Authentication
+
+MediAI uses dual Supabase clients configured in `src/server/supabase.ts` and `src/services/supabaseClient.ts`:
+- **Service-Role Admin Client (`getSupabaseAdmin()`)**: Server-only (`server.ts`) using `SUPABASE_SERVICE_ROLE_KEY` for user provisioning, cross-table clinical workflows, RAG ingestion, and live operational analytics.
+- **Public Anon Client**: Client-side (`supabaseClient.ts`) using `SUPABASE_ANON_KEY` (fetched dynamically via `/api/config` or build env) for Supabase Auth sessions and Google OAuth flows.
+
+### Key Database Security & Reliability Features
+- **Row-Level Security (RLS)** enabled across clinical Silver tables, RAG tables (`rag_documents`, `rag_document_chunks`), private storage (`storage.objects` in bucket `rag-documents`), and AI conversation tables (`ai_conversations`, `ai_conversation_messages`).
+- **Public Directory View (`public.silver_doctors_public`)**: Exposes active practitioner profiles (`WHERE is_active = true`) to the Booking Wizard and public doctor availability queries without exposing sensitive internal fields.
+- **Booking Conflict Trigger (`trg_prevent_appointment_conflict`)**: Database-level guard paired with `src/server/bookingValidation.ts` (`Asia/Kolkata` IANA timezone validation) to eliminate double-booked slots and UTC day-boundary drift.
+- **User Preferences Persistence**: `public.app_users.preferences` JSONB column (GIN-indexed) persists UI settings such as `chatbot_enabled` non-destructively without touching clinical records.
+
+---
+
+## 6. JWT Authentication & Role-Based Access Control (RBAC)
+
+### Authentication Flows
+1. **Unified Common Login (`POST /api/auth/common-login`)**: Single login interface accepting either a registered **Email Address** or a generated hospital ID (`P######` for Patients, `D######` for Doctors, `S######` for Staff). Returns a Supabase JWT access token, refresh token, and verified role profile.
+2. **Streamlined Role-Based Signup (`POST /api/auth/common-register`)**: Public registration supports **Patient**, **Doctor**, and **Staff** accounts only. The **Admin** role is intentionally excluded from public registration to prevent privilege escalation.
+3. **Google OAuth Onboarding (`POST /api/auth/oauth/resolve`, `POST /api/auth/oauth/complete-profile`)**: Supports one-click Google sign-in via Supabase Auth with guided onboarding and automatic default `patient` role assignment.
+4. **Automatic Token Refresh (`POST /api/auth/refresh`)**: `authService.ts` tracks JWT expiration (`expiresAt`) and transparently refreshes near-expiry tokens before API and chatbot requests.
+5. **Concurrency-Safe Atomic Hospital ID Allocator (`HospitalIdAllocator`)**: Allocates unique, collision-checked permanent IDs (`P`, `D`, `S` prefixes) during onboarding.
+
+### Server-Side Enforcement & Governance
+- **Middleware Guards**: `authenticateToken` validates Bearer JWTs against Supabase Auth and resolves `public.app_users` 1:1 with `auth.users(id)`. Role guards (`requirePatientRole`, `requireDoctorRole`, `requireStaffRole`, `requireAdminRole`) enforce strict HTTP `401` / `403` isolation.
+- **Zero-Trust AI Role Resolution**: `resolveOptionalMediAiUserContext()` derives the caller's role and entity IDs (`userId`, `patientId`, `doctorId`, `staffId`) strictly from the verified JWT + `app_users` row. Client-supplied `role` and `allowed_categories` fields are completely ignored.
+- **Executive Role Governance (`POST /api/admin/users/update-role`)**: Allows verified Admins to transition user roles while archiving prior clinical IDs in `historical_identifiers` and logging immutable entries in `/api/admin/audit-logs`.
+
+---
+
+## 7. Four Role-Specific Operational Dashboards
+
+MediAI enforces strict single-role dashboard confinement in `src/App.tsx`:
+
+| Role | Component | Core Implemented Capabilities |
 | :--- | :--- | :--- |
-| **Patient Visits** | `silver_encounters` | Exact count of clinical encounters matching `encounter_date = selectedDate`. |
-| **Total Appointments** | `silver_appointments` | Exact count of patient bookings matching `appointment_date = selectedDate`. |
-| **Appointment Status Distribution** | `silver_appointments` | Grouped breakdown by `status` (`Completed`, `Scheduled`, `Cancelled`, `No Show`, `Confirmed`) with percentages. |
-| **Appointments by Department** | `silver_appointments` ⋈ `silver_doctors` | Joins appointments with physician specialties (`specialty`) on `doctor_id` for `selectedDate`, ordered descending. |
-| **Staff Present** | `silver_staff_assignment` | Distinct active `staff_id` with non-cancelled shift assignments on `assignment_date = selectedDate`. |
-| **Doctors on Duty** | `silver_appointments` ∪ `silver_staff_assignment` | Union of distinct `doctor_id` with active consultations or duty assignments on `selectedDate`. |
-| **7-Day Volume Trend** | `silver_encounters` & `silver_appointments` | Comparative daily counts across the 7 days ending on `selectedDate`. |
-
-### 2. Timezone & Boundary Guarantees
-- **Strict Hospital Timezone**: All date boundaries default to and respect `Asia/Kolkata` (IST) using IANA resolution (`getHospitalLocalDateTime('Asia/Kolkata')`).
-- **No UTC Shift Errors**: Date arithmetic computes boundaries explicitly without local host machine drift.
-- **Empty State & Zero Handling**: Unrecorded dates (e.g. future dates or dates with no visits) cleanly display 0 values and offer 1-click navigation to the latest operational date (`2026-09-30`).
-
-### 3. Backend Endpoints & Role Authorization
-- `GET /api/admin/dashboard-stats?date=YYYY-MM-DD`: Protected endpoint requiring verified `admin` role via `authenticateToken` and `requireAdminRole`. Returns compact aggregated datasets in < 2 seconds.
-- `GET /api/admin/daily-analytics`: Alias route forwarding directly to `/api/admin/dashboard-stats`.
+| **Patient** (`patient`) | `PatientDashboard.tsx` | Care overview, interactive **Appointment Booking Wizard** (branch, specialty, live slots, channel, priority, cancellation), clinical encounters, prescription tracker, diagnostic lab results with abnormal flags, 6-dimension patient experience feedback form, dedicated full-page & floating **Patient AI Assistant** (with non-destructive toggle). |
+| **Doctor** (`doctor`) | `DoctorDashboard.tsx` | Daily consultation agenda, inpatient ward rounds, pending diagnostic lab review with one-click sign-off, clinical encounter & e-prescription authoring modal, ward bed availability lookup, assigning support staff to patients (`/api/doctor/assign-staff`), and floating **Doctor AI Assistant**. |
+| **Staff** (`staff`) | `StaffDashboard.tsx` | Interactive Ward Bed Management Grid (status controls: `Occupied`, `Available`, `Cleaning`, `Reserved`, `Maintenance`), triage intake queue, patient vitals telemetry logging modal (HR, BP, SpO2, Temp), personal shift & doctor assignment tracker (`/api/staff/my-assignments`), and floating **Staff AI Assistant**. |
+| **Admin** (`admin`) | `AdminDashboard.tsx` | **Date-Filtered Admin Command Center** (`Asia/Kolkata` date picker, Patient Visits, Doctors on Duty, Staff Present, Total Appointments, Department Bar Chart, Status Distribution, 7-Day Comparative Trend), **Feedback Analytics** (`/api/admin/feedback-analytics`), **Workforce Roster & Account-to-Employee Mapping** (`/api/admin/roster`, `/api/admin/users`), **Role Governance & Immutable Audit Logs**, **Hospital Broadcasts**, **RAG Knowledge Base Manager**, and floating **Admin AI Assistant**. |
 
 ---
 
-## AI Hospital Assistant & Clinical Safety Architecture
+## 8. Role-Specific AI Chatbots & Conversation Isolation
 
-The **MediAI AI Hospital Assistant** is a 24/7 intelligent patient companion engineered to enhance patient navigation, improve access to hospital services, and enforce strict clinical safety boundaries.
+MediAI implements **four distinct role-specific AI chatbot experiences** (plus a restricted public guest guide on the login screen), configured in `src/config/roleChatbots.ts` and mounted via dedicated wrapper components in `src/components/chatbots/`:
 
-### 1. Grounded Hospital Knowledge Directory
-The assistant is deeply grounded in verified MediAI hospital operations:
-- **10 Accredited Specialties**: Cardiology & Vascular Medicine, Neurology & Neurosciences, General Internal Medicine, Emergency Medicine & Trauma, Pediatrics & Neonatology, Oncology & Hematology, Orthopedic Surgery, Obstetrics & Gynecology, Radiology & Diagnostic Imaging, Pulmonology & Critical Care.
-- **4 Hospital Campuses & Facilities**:
-  - `BR-MAIN`: MediAI Medical Center — Main Campus (400 Medical Center Way; 24/7 Emergency & Inpatient).
-  - `BR-WEST`: MediAI West Ambulatory & Imaging Pavilion (1850 Valley View Boulevard).
-  - `BR-CARD`: MediAI Heart & Vascular Specialty Institute (920 Cardio Boulevard).
-  - `BR-NEURO`: MediAI Neurosciences & Pediatric Specialty Care (310 Pediatric Way).
-- **Verified Inpatient Visiting Hours**:
-  - General Wards (2A–5C): 10:00 AM – 8:00 PM daily (maximum 2 visitors per bedside).
-  - Intensive Care Units (ICU & CICU): 12:00 PM – 2:00 PM and 5:00 PM – 7:00 PM (immediate family only).
-  - Pediatric Care Pavilion: 24/7 bedside access for parents and legal guardians.
-  - Emergency Department: Open 24/7/365 at Main Campus.
-
-### 2. Clinical Emergency Safety Guardrails
-The assistant incorporates medical safety detection that inspects all user prompts for acute, life-threatening symptoms:
-- **Emergency Keywords**: Chest pain, shortness of breath, cannot breathe, stroke, numbness, heart attack, dying, severe trauma, active bleeding.
-- **Immediate Escalation Protocol**: The assistant immediately surfaces a high-priority advisory directing the patient to call **911** or proceed directly to the **MediAI 24/7 Emergency Department** (+1 (555) 234-8099).
-- **Zero Diagnosis Rule**: The assistant strictly avoids medical diagnoses, prescribing medications, or altering physician-directed treatment plans.
-
-### 3. Authenticated Schedule Isolation & Patient Privacy
-When an authenticated patient interacts with the assistant:
-- The backend resolves the user's verified identity from their `Bearer` authentication token.
-- Only the authenticated patient's active consultations are retrieved from `silver_appointments`.
-- Cross-patient schedule leakage is strictly prevented through authenticated session boundaries and RLS policies.
-
-### 4. Dual-Engine Architecture (Gemini 3.8 Flash + Resilient Directory Fallback)
-- **Primary Engine**: Generates contextual, compassionate responses using `@google/genai` with model `gemini-3.8-flash`. System instructions ground the model in verified hospital data, schedule parameters, and safety directives.
-- **Resilient Fallback Engine**: If the external API experiences latency, quota exhaustion, or is offline, the backend seamlessly falls back to a deterministic, rule-grounded hospital reply engine without interrupting the user experience.
-
-### 5. Non-Destructive User Preferences & Removal
-- **Customizable Experience**: Patients can dismiss, toggle, or permanently remove the AI Hospital Assistant launcher via the user interface.
-- **Database Persistence**: User preferences are persisted in `public.app_users.preferences` JSONB via `/api/user/preferences`.
-- **Absolute Clinical Isolation**: Removing or disabling the chatbot changes **only** the `preferences.chatbot_enabled` flag. Patient medical records, clinical encounters, lab results, prescriptions, and appointment schedules remain completely untouched.
-
-### 6. Component Architecture & Endpoints
-
-| Component / File | Purpose |
-| :--- | :--- |
-| `AiHospitalAssistantLauncher.tsx` | Floating action button (FAB) with pulse indicator, tooltip, badge, and dismiss actions. |
-| `AiHospitalAssistantLogo.tsx` | Custom SVG vector logo combining medical cross, healthcare robotic visor, and speech bubble. |
-| `AiHospitalAssistant.tsx` | Slide-out chat panel featuring message history, clear chat, dynamic quick action chips, and preference toggles. |
-| `aiChatService.ts` | Client-side service managing chat requests (`/api/ai/chat`), local session storage, and preference syncing. |
-| `20261028000000_add_user_preferences_chatbot.sql` | Supabase migration adding `preferences JSONB` to `public.app_users` with GIN indexing. |
-| `tests/aiChatbot.test.ts` | Automated test suite validating input sanitization, emergency directives, directory grounding, and preference isolation. |
-
----
-
-## Unified Authentication & Security Architecture
-
-MediAI implements a hardened, unified authentication system designed specifically for healthcare environments:
-
-### 1. Unified Common Login (`POST /api/auth/common-login`)
-- **Common Credential Entry**: A single login interface where users log in with their **Email Address or ID**:
-  - Patients can use their Patient ID (e.g. `P1001`, `P182162`) or registered email.
-  - Physicians can use their Doctor ID (e.g. `D100001`, `DOC-7721`) or hospital email.
-  - Clinical staff can use their Staff ID (e.g. `S100001`, `STF-4401`) or hospital email.
-  - Administrators use their administrative email.
-- **Automatic Identity Recognition**: Server-side and client-side regex detection (`/^P\d+$/i`, `/^D\d+$/i`, `/^S\d+$/i`) automatically identifies the user type and routes them to their authorized dashboard (`patient-dashboard`, `doctor-dashboard`, `staff-dashboard`, `admin-dashboard`).
-
-### 2. Streamlined Role-Based Signup (`POST /api/auth/common-register`)
-- **Account Type Selector**: The public registration interface allows users to select from:
-  1. **Patient**
-  2. **Doctor**
-  3. **Staff**
-- **Public Admin Removal**: The `admin` role has been completely removed from public signup to prevent self-elevation exploits. Administrative accounts can only be provisioned by existing administrators through internal governance workflows.
-- **Field Streamlining**:
-  - **Doctor Signup**: Removed the `Medical Registration Number` field. Retains full name, email, phone, date of birth, specialization, qualifications, department, experience, and password.
-  - **Staff Signup**: Removed the `Staff ID` field. Retains full name, email, phone, date of birth, department, designation, experience, and password.
-  - **Patient Signup**: Full name, email, phone, date of birth, password, and privacy consent.
-
-### 3. Concurrency-Safe Atomic Hospital ID Allocator (`HospitalIdAllocator`)
-- Unique, permanent IDs are generated for new hospital users:
-  - **`P` Prefix for Patients** (e.g. `P100001`)
-  - **`D` Prefix for Doctors** (e.g. `D100001`)
-  - **`S` Prefix for Clinical Staff** (e.g. `S100001`)
-- Allocations use a concurrency-safe queue with collision detection against existing records and database sequences, preventing duplicate IDs.
-
-### 4. Executive Role Governance & Clinical ID Retention (`POST /api/admin/users/update-role`)
-- **Strict Administrator Guard (`requireAdminRole`)**: Guarded against unauthorized callers (returning HTTP `403 Forbidden`).
-- **Clinical Identifier Preservation**: When an administrator reassigns a doctor or staff member to a patient role, their clinical identifiers (`doctor_id`, `staff_id`) are preserved in `historical_identifiers` for longitudinal medical audit compliance while immediately revoking privileged dashboard access.
-- **Dual-Layer Synchronization**: Updates synchronously commit to both the active application registry and Supabase PostgreSQL `public.app_users` and `public.audit_logs`.
-
-### 5. Account-to-Employee Mapping & Shift Governance (`GET /api/admin/users`)
-- **Verified Primary Key Relationships**: Links platform user accounts (`app_users`) to physical employee tables using canonical foreign keys rather than heuristic name matching:
-  - Doctor accounts: `app_users.doctor_id` ➔ `silver_doctors.doctor_id` (Primary Key).
-  - Staff accounts: `app_users.staff_id` ➔ `silver_staff.staff_id` (Primary Key).
-  - Patient accounts: `app_users.patient_id` ➔ `silver_patients.patient_id`.
-  - Supabase Auth: `app_users.id` ➔ `auth.users.id` (UUID).
-- **Verified Mapping States**:
-  - `Linked`: Account is confirmed and bound to an existing row in `silver_doctors` or `silver_staff`.
-  - `Unlinked`: Registered doctor/staff account lacks an assigned employee ID in their profile.
-  - `Needs Review`: Account has an assigned ID, but no matching record exists in the silver database table.
-  - `Administrator`: Privileged executive governance accounts with full platform management rights.
-  - `Patient`: Outpatient and inpatient consumer accounts.
-- **Shared Date Synchronization (`Asia/Kolkata`)**: Roster schedules and shift activities dynamically synchronize with the Admin Operations & Clinical Performance selected date without requiring re-authentication or page reloads.
-- **Multi-Assignment Preservation Without Row Duplication**: When an employee has multiple clinical assignments or booked consultations on the selected date (`silver_staff_assignment`, `silver_appointments`), they are displayed in a clean multi-assignment badge stack within their unified profile rather than duplicating the employee record.
-- **Department & Shift Filtering**:
-  - Filter and group workforce by verified department (`silver_doctors.specialty` and `silver_staff.department`).
-  - Filter by clinical shift window (`Morning`, `Evening`, `Night`, `Rotational`, `Off Duty`).
-  - Search by Name, Email, Employee ID, or account UUID.
-- **Scheduled vs. Physical Attendance Distinction**: Explicitly identifies operational status as `Scheduled`, `In Progress`, `Completed`, or `Off Duty` based on assignment and consultation status without falsely claiming biometric badge-in attendance.
-
----
-
-## Medallion Architecture & Canonical Silver Schema
-
-MediAI adopts the **Medallion Data Architecture**. The Supabase PostgreSQL layer houses the **Silver Layer** (curated, validated, typed, and structured relational tables). 
-
-The application model conforms to **10 Canonical Silver Entities**, matching the enterprise MySQL `hospital_db` schema while extending it for authenticated web applications:
-
-```
-                     ┌───────────────────┐
-                     │    auth.users     │
-                     └─────────┬─────────┘
-                               │ 1:1
-                     ┌─────────▼─────────┐
-                     │ public.app_users  │
-                     └─────────┬─────────┘
-                               │
-        ┌──────────────────────┼──────────────────────┐
-        │                      │                      │
- ┌──────▼──────────┐  ┌────────▼────────┐   ┌─────────▼────────┐
- │ silver_patients │  │ silver_doctors  │   │   silver_staff   │
- └──────┬──────────┘  └────────┬────────┘   └─────────┬────────┘
-        │                      │                      │
-        ├──────────────────────┼──────────────────────┘
-        │                      │
- ┌──────▼──────────────┐       │
- │ silver_appointments │       │
- └──────┬──────────────┘       │
-        │                      │
-        ├──────────────────────┤
-        │                      │
- ┌──────▼───────────┐ ┌────────▼──────────┐ ┌──────────────────┐
- │ silver_encounters│ │  silver_feedback  │ │silver_staff_     │
- └──────┬───────────┘ └───────────────────┘ │assignment        │
-        │                                   └──────────────────┘
-        ├──────────────────────┐
-        │                      │
- ┌──────▼──────────────┐┌──────▼───────────┐
- │silver_prescriptions ││silver_lab_results│
- └─────────────────────┘└──────────────────┘
-```
-
-### Table Specifications
-
-| # | Entity | Primary Key | Description & Canonical Fields |
+| Chatbot | Component | RAG Knowledge Categories | Live DB Authorization |
 | :--- | :--- | :--- | :--- |
-| **1** | `public.app_users` | `id` (UUID) | 1:1 linkage to `auth.users(id)`. Attributes: `patient_id`, `role`, `preferences` (JSONB), `must_change_password`, `is_active`. |
-| **2** | `silver_patients` | `patient_id` (TEXT) | `name`, `date_of_birth`, `age`, `gender`, `city`, `state`, `socioeconomic_status`, `occupation`, `registration_date`, `phone_number`, `email`. |
-| **3** | `silver_doctors` | `doctor_id` (TEXT) | `doctor_name`, `department_id`, `department_name`, `specialization`, `qualification`, `experience_years`, `city`, `employment_type`, `availability`, `joining_date`, `phone_number`, `email`, `is_active`. |
-| **4** | `silver_staff` | `staff_id` (TEXT) | `staff_name`, `staff_type`, `role`, `department_name`, `ward_id`, `shift_type`, `shift_start`, `shift_end`, `employment_type`, `experience_years`, `status`, `joining_date`, `is_active`. |
-| **5** | `silver_appointments` | `appointment_id` (TEXT) | `patient_id`, `doctor_id`, `appointment_date`, `appointment_time`, `appointment_type`, `department_name`, `booking_channel`, `priority`, `status`, `wait_time_minutes`, `consultation_duration_minutes`. |
-| **6** | `silver_encounters` | `encounter_id` (TEXT) | `patient_id`, `doctor_id`, `department_id`, `department_name`, `encounter_type`, `encounter_date`, `admission_date`, `discharge_date`, `diagnosis_code`, `diagnosis_description`, `treatment_type`, `treatment_outcome`, `follow_up_date`, `notes`, `appointment_id` (optional). |
-| **7** | `silver_prescriptions` | `prescription_id` (TEXT) | `encounter_id`, `patient_id`, `doctor_id`, `medication_name`, `dosage`, `frequency`, `duration_days`, `route`, `refill_allowed`, `prescription_date`, `prescription_status`, `start_date`, `end_date`, `instructions`. |
-| **8** | `silver_lab_results` | `lab_result_id` (TEXT) | `encounter_id`, `patient_id`, `test_type`, `test_name`, `result_value`, `reference_range`, `test_status`, `test_ordered_date`, `result_date`, `interpretation`. |
-| **9** | `silver_feedback` | `feedback_id` (TEXT) | `patient_id`, `doctor_id`, `department_id`, `appointment_id`, `rating`, `doctor_rating`, `staff_rating`, `cleanliness_rating`, `wait_time_rating`, `likely_to_recommend`, `feedback_date`, `sentiment`, `feedback_text`. |
-| **10** | `silver_staff_assignment` | `assignment_id` (TEXT) | 14-column clinical assignment ledger: `staff_id`, `staff_name`, `role`, `department_id`, `department_name`, `ward_id`, `shift_id`, `shift_date`, `shift_type`, `shift_start_time`, `shift_end_time`, `assignment_status`, `assigned_by`. |
+| **Patient AI Assistant** | `PatientAiAssistant.tsx` | `patients`, `common` | Public doctor counts/availability + own today's appointments |
+| **Doctor AI Assistant** | `DoctorAiAssistant.tsx` | `doctors`, `common` | Doctor/staff counts + own today's appointments & assigned staff |
+| **Staff AI Assistant** | `StaffAiAssistant.tsx` | `staff`, `common` | Doctor/staff counts + hospital today's appointments & staff assignments |
+| **Admin AI Assistant** | `AdminAiAssistant.tsx` | `patients`, `doctors`, `staff`, `common`, `admin` | Full hospital-wide live Silver database metrics (all 6 metrics) |
+| **MediAI Hospital Guide** *(Guest)* | `AiHospitalAssistantLauncher.tsx` (`assistantRole="guest"`) | `common` only | Public doctor availability & registered doctor count only |
+
+### Key UX & Isolation Guarantees
+- **Distinct Identities**: Each chatbot has its own title, subtitle, welcome heading, welcome message, input placeholder, suggested prompts, and role-specific accent theme while reusing the polished dark-teal `AiHospitalAssistant` shell.
+- **Clean Answer-Focused Interface**: The chatbot UI displays clear assistant replies, inline markdown formatting, typing indicators, suggested prompts, quick actions, and a collapsible server-backed conversation history drawer (**New Chat**, switch thread, delete thread). The frontend intentionally omits a Sources/citations panel while preserving source metadata internally on the backend for auditing and diagnostics.
+- **Strict Per-User & Per-Role Conversation Isolation (`src/server/aiConversations.ts`)**:
+  - Every conversation is owned by `(user_id, role)` linked to `auth.users(id)` and receives a cryptographically unique session ID (`mediai-<role>-<uuid>`).
+  - Server endpoints (`GET/POST /api/ai/conversations`, `GET/DELETE /api/ai/conversations/:id`, `POST /api/ai/chat`, `DELETE /api/ai/session/:sessionId`) verify ownership on every operation and reject cross-account or cross-role access with HTTP **`403 Forbidden`** (and unauthenticated requests with **`401 Unauthorized`**).
+  - Logging out, session expiration, or switching accounts immediately wipes all `mediai_ai_*` `sessionStorage` keys and resets React component state via `accountScopeKey`.
 
 ---
 
-## Supabase Database & Security Model
+## 9. Advanced RAG Architecture (LangChain, FAISS, pgvector, Embeddings & Groq/Gemini)
 
-### 1. Row Level Security (RLS)
-Every table under `public` has Row Level Security enabled:
-- **Patients**: Restricted strictly to viewing and updating their own linked records using `auth.uid() = app_users.id AND app_users.patient_id = silver_*.patient_id`.
-- **Doctors & Clinical Staff**: Granted read and write access scoped to their assigned departments and patient appointments.
-- **Service-Role Isolation**: Administrative write operations (e.g. system provisioning, conflict auditing) run exclusively through `supabaseAdmin` in `server.ts` utilizing the private `SUPABASE_SERVICE_ROLE_KEY`.
+MediAI's knowledge retrieval combines an external **Railway FastAPI Advanced RAG service** with **Supabase `pgvector`** role-filtered chunk storage:
 
-### 2. Views & Information Hiding
-- **`public.silver_doctors_public`**: Secure view exposed to `anon` and `authenticated` roles for doctor lookup and booking wizards.
-  - Column layout preserves application contracts (`doctor_id`, `doctor_name`, `specialty`, `qualification`, `experience_years`, `hospital_branch`, `consultation_fee`, `availability_schedule`, `rating`, `is_active`) while making canonical fields (`department_id`, `department_name`, `city`, `phone_number`, `email`) accessible.
-  - Filters out inactive practitioners (`WHERE is_active = true`).
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as Authenticated User (React SPA)
+    participant Express as MediAI Express Server (server.ts)
+    participant SupaDB as Supabase PostgreSQL (pgvector)
+    participant Railway as Railway FastAPI RAG (LangChain + Groq)
 
-### 3. Concurrency & Conflict Prevention
-- **Trigger `trg_prevent_appointment_conflict`**: Database-level function preventing duplicate active appointment bookings for the same doctor at the same date and time slot.
-- **Backend Timezone Validation**: Enforced in `src/server/bookingValidation.ts` using the hospital's local IANA timezone (`Asia/Kolkata`) to avoid UTC day-boundary drift.
+    User->>Express: POST /api/ai/chat (Bearer JWT, message, conversation_id)
+    Express->>Express: Verify JWT → resolve verifiedRole & allowedCategories
+    Express->>Express: Verify conversation ownership (user_id + role)
+    Express->>SupaDB: retrieveAuthorizedRagChunks (match_rag_documents / FTS)
+    SupaDB-->>Express: Category-filtered Active chunks only
+    Express->>Railway: POST /api/rag/chat (Bearer RAG_API_KEY, question, session_id, role, allowed_categories)
+    Railway->>Railway: Embed query (all-MiniLM-L6-v2, 384-dim)
+    Railway->>SupaDB: RPC match_rag_documents(query_embedding, allowed_categories)
+    SupaDB-->>Railway: Authorized semantic matches
+    Railway->>Railway: LangChain RAG chain + FAISS/pgvector context → Groq LLM synthesis
+    Railway-->>Express: Grounded answer + internal source metadata
+    Express->>SupaDB: Persist turn to ai_conversation_messages
+    Express-->>User: JSON reply + conversationId + queryMode
+```
 
----
-
-## Environment Configuration
-
-MediAI requires environment configuration for local development and production deployments. 
-
-> **Security Rule**: Never commit secrets, service-role keys, or invitation codes to version control. Set these in your hosting environment or local `.env`.
-
-### Variable Reference
-
-| Variable Name | Required | Context | Description |
-| :--- | :---: | :--- | :--- |
-| `SUPABASE_URL` | **Yes** | Server & Client | HTTPS URL for the Supabase project REST & Auth endpoint. |
-| `SUPABASE_ANON_KEY` | **Yes** | Server & Client | Public anonymous key for client-side queries and authentication. |
-| `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | Server Only | **Confidential.** High-privilege secret key for server-side provisioning and administrative operations in `server.ts`. |
-| `DATABASE_URL` | Optional | Server Only | Direct/pooled PostgreSQL connection string for migrations or external ORM tools. |
-| `HOSPITAL_INVITE_CODES` | Optional | Server Only | Comma-separated authorization tokens for clinical staff onboarding. |
-| `ADMIN_INVITATION_CODES` | Optional | Server Only | Comma-separated authorization tokens for system administrator onboarding. |
-| `HOSPITAL_TIMEZONE` | Optional | Server Only | Standard IANA timezone (e.g. `Asia/Kolkata`). Defaults to `America/Los_Angeles` if unset. |
-| `GEMINI_API_KEY` | Optional | Server Only | API key for Google Gemini generative AI features (Gemini 3.8 Flash). |
-| `APP_URL` | Optional | Server Only | Application public origin for OAuth callbacks and links. |
-| `PORT` | Optional | Server Only | Server listening port (default: `3000`). |
+### Pipeline Components
+- **Orchestration & Generation (Railway FastAPI)**: Uses **LangChain** retrieval chains with **FAISS / Supabase `pgvector`** vector search and **Groq** LLM inference for low-latency grounded answers.
+- **Embeddings Pipeline (`src/server/roleBasedRag.ts`)**:
+  - **Primary**: Calls Railway `POST /api/rag/embed` (`sentence-transformers/all-MiniLM-L6-v2`, 384 dimensions) in batches so stored document chunk vectors match query vectors identically.
+  - **Optional Fallback**: If Railway returns `404` for `/api/rag/embed` and `GEMINI_API_KEY` is configured on the server, falls back to `@google/genai` (`text-embedding-004`).
+- **Database-Enforced Retrieval Filtering**:
+  - `public.match_rag_documents(query_embedding, allowed_categories, match_count, match_threshold)` enforces `c.category = ANY(allowed_categories)`, `d.processing_status = 'Active'`, and `vector_dims(c.embedding) = vector_dims(query_embedding)` **before** returning rows.
+  - `public.search_rag_documents_by_role(query_text, allowed_categories, match_count)` provides English full-text search fallback using GIN `to_tsvector('english', content)`.
+  - Defense-in-depth application filter (`filterChunksByAuthorizedCategories`) guarantees unauthorized category chunks never reach LLM context.
 
 ---
 
-## Local Development & Testing
+## 10. Railway Advanced RAG API Integration
+
+All communication with the Railway Advanced RAG service is proxied strictly server-side from `server.ts`:
+
+- **Base URL Resolution**: Configured via `RAG_API_BASE_URL` (fallback `RAG_API_URL`, default `https://advancerag-production.up.railway.app`).
+- **Server-Side Authentication**: Uses `RAG_API_KEY` (or `RAILWAY_RAG_API_KEY`) sent as `Authorization: Bearer <RAG_API_KEY>`. The user's Supabase JWT is **never** forwarded to Railway, and `RAG_API_KEY` is never exposed to the browser.
+- **Integrated Railway Endpoints**:
+  - `POST /api/rag/chat` — Sends `{ question, session_id, role, allowed_categories }` with verified server-derived permissions.
+  - `POST /api/rag/embed` — Generates batch embeddings during Admin PDF/DOCX document ingestion and reprocessing.
+  - `DELETE /api/rag/session/:sessionId` — Resets upstream conversational memory when an owned conversation or session is deleted.
+- **Multi-Category Admin Retrieval Support (`invokeRailwayRagWithMultiCategorySupport`)**: When an Admin queries across all five categories (`patients`, `doctors`, `staff`, `common`, `admin`) and encounters top-k crowding, the server automatically performs up to two focused category retries strictly within the verified `allowedCategories` set, accompanied by safe diagnostic logging (`verifiedRole`, `allowedCategories`, `categoriesSentToRailway`, returned categories, and chunk count).
+
+See `docs/railway_role_based_rag_extension.md` for the FastAPI contract specification.
+
+---
+
+## 11. Hybrid RAG: Document Retrieval + Live Supabase Silver Queries
+
+Implemented in `src/server/hybridRagQuery.ts`, MediAI prevents stale document counts by routing every user prompt through `classifyChatIntent()` into one of three execution modes:
+
+```mermaid
+flowchart TD
+    Q["Incoming Chat Question<br/>POST /api/ai/chat"] --> CL["classifyChatIntent(question)"]
+
+    CL -- "Quantitative Live Count Only<br/>(mode = 'live_db')" --> LDB["executeLiveHospitalQueries()<br/>Role-Authorized Silver SQL<br/>(Asia/Kolkata Clock)"]
+    CL -- "Policy / Guide / Procedure Only<br/>(mode = 'static_rag')" --> RAG["Railway Advanced RAG +<br/>Role-Filtered pgvector Retrieval"]
+    CL -- "Quantitative + Policy Combined<br/>(mode = 'hybrid')" --> PAR["Parallel Execution:<br/>Live Silver SQL + Railway RAG"]
+
+    PAR --> COMB["combineHybridResponses()<br/>Verified Live Stats + Policy Guidance"]
+    LDB --> RESP["Persist Turn & Return JSON Reply"]
+    RAG --> RESP
+    COMB --> RESP
+```
+
+### Live Metrics & Role Authorization Matrix
+
+| Live Metric (`LiveMetricIntent`) | Silver Table(s) Queried | Admin | Doctor | Staff | Patient | Guest |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `registered_patients` | `silver_patients` | Hospital | Denied | Denied | Denied | Denied |
+| `registered_doctors` | `silver_doctors` | Hospital | Hospital | Hospital | Hospital | Hospital |
+| `available_doctors` | `silver_doctors` *(live schedule parser in `Asia/Kolkata`)* | Hospital | Hospital | Hospital | Hospital | Hospital |
+| `todays_appointments` | `silver_appointments` *(active `Scheduled`/`Confirmed`)* | Hospital | Self (`doctor_id`) | Hospital | Self (`patient_id`) | Denied |
+| `staff_assigned_to_doctors` | `silver_staff_assignment` | Hospital | Self (`doctor_id`) | Hospital | Denied | Denied |
+| `registered_staff` | `silver_staff` | Hospital | Hospital | Hospital | Denied | Denied |
+
+- Live queries include an exact hospital-local `asOf` timestamp (`Asia/Kolkata`) and surface honest database errors without ever fabricating zero counts.
+
+---
+
+## 12. Admin Knowledge Base Document Management
+
+Accessible exclusively to verified Admins inside `AdminDashboard.tsx` (`KnowledgeBaseManager.tsx`, `KnowledgeBaseUploadModal.tsx`, `KnowledgeBaseDocumentModal.tsx`):
+
+### Five Role-Based Document Categories
+
+| Folder / Category | Target Content | Accessible By |
+| :--- | :--- | :--- |
+| `patients` | Patient guides, appointment booking, discharge instructions, insurance, FAQs | Patient, Admin |
+| `doctors` | Clinical guidelines, physician protocols, diagnostic workflows | Doctor, Admin |
+| `staff` | Nursing & staff SOPs, shift handover procedures, ward coordination | Staff, Admin |
+| `common` | Shared hospital policies, visiting hours, campus locations, general rules | Guest, Patient, Doctor, Staff, Admin |
+| `admin` | Admin governance, RBAC administration, hospital operations, RAG management (includes `docs/Admin_RAG_Guide.docx`) | Admin only |
+
+### End-to-End Ingestion Workflow (`src/server/roleBasedRag.ts`)
+1. **Strict File Validation**: Enforces `.pdf` and `.docx` extensions, 25 MB size limit, sanitized storage paths (path traversal protection), and binary magic-byte inspection (`%PDF-` for PDF, `PK\x03\x04` ZIP header for DOCX).
+2. **Private Storage Upload**: Persists original files to Supabase private bucket `rag-documents` under `<category>/<uuid>_<sanitized_name>`.
+3. **Text Extraction & Chunking**: Extracts text via `pdf-parse` v2 (PDF) or `mammoth` (DOCX) and splits content into clean overlapping semantic chunks.
+4. **Vector Embedding & Indexing**: Generates real embeddings via Railway `/api/rag/embed` (with optional Gemini fallback) and stores chunks in `public.rag_document_chunks`.
+5. **Lifecycle & Management**: Tracks status (`Pending` → `Processing` → `Active` / `Failed`), supports searching/filtering by category, status, and file type, generates 60-second signed preview URLs, supports one-click reprocessing (`/reprocess`), and performs cascading deletion of storage objects, document metadata, and vector chunks.
+
+---
+
+## 13. Database Tables & Relationships
+
+```mermaid
+erDiagram
+    AUTH_USERS ||--|| APP_USERS : "1:1 (id)"
+    APP_USERS ||--o| SILVER_PATIENTS : "patient_id"
+    APP_USERS ||--o| SILVER_DOCTORS : "doctor_id"
+    APP_USERS ||--o| SILVER_STAFF : "staff_id"
+
+    SILVER_PATIENTS ||--o{ SILVER_APPOINTMENTS : "books"
+    SILVER_DOCTORS ||--o{ SILVER_APPOINTMENTS : "conducts"
+    SILVER_PATIENTS ||--o{ SILVER_ENCOUNTERS : "has"
+    SILVER_DOCTORS ||--o{ SILVER_ENCOUNTERS : "attends"
+    SILVER_ENCOUNTERS ||--o{ SILVER_PRESCRIPTIONS : "issues"
+    SILVER_ENCOUNTERS ||--o{ SILVER_LAB_RESULTS : "orders"
+    SILVER_PATIENTS ||--o{ SILVER_FEEDBACK : "submits"
+    SILVER_DOCTORS ||--o{ SILVER_FEEDBACK : "receives"
+    SILVER_STAFF ||--o{ SILVER_STAFF_ASSIGNMENT : "assigned"
+    SILVER_DOCTORS ||--o{ SILVER_STAFF_ASSIGNMENT : "supported_by"
+
+    AUTH_USERS ||--o{ RAG_DOCUMENTS : "uploaded_by"
+    RAG_DOCUMENTS ||--o{ RAG_DOCUMENT_CHUNKS : "ON DELETE CASCADE"
+
+    AUTH_USERS ||--o{ AI_CONVERSATIONS : "owns (user_id + role)"
+    AI_CONVERSATIONS ||--o{ AI_CONVERSATION_MESSAGES : "ON DELETE CASCADE"
+```
+
+### Schema Migrations (`supabase/migrations/`)
+Run migrations in chronological order in the Supabase SQL Editor or via Supabase CLI:
+1. `20261017000000_medi_ai_canonical_migration.sql` — Core `app_users`, canonical Silver tables, RLS, and conflict triggers.
+2. `20261023000000_canonical_silver_schema_alignment.sql` — Canonical column alignment across all Silver entities and `silver_doctors_public` view (`20261023000001_*_rollback.sql` available for rollback).
+3. `20261028000000_add_user_preferences_chatbot.sql` — Adds `preferences JSONB` with GIN index on `public.app_users`.
+4. `20261130000000_role_based_rag_knowledge_base.sql` — Enables `pgvector`, creates `rag_documents`, `rag_document_chunks`, `match_rag_documents`, `search_rag_documents_by_role`, role helper functions, RLS, and private `rag-documents` storage bucket policies.
+5. `20261201000000_add_admin_rag_category.sql` — Adds dedicated `admin` category to `rag_documents`, `rag_document_chunks`, and `get_authorized_rag_categories()`.
+6. `20261202000000_role_specific_ai_conversations.sql` — Creates `ai_conversations` and `ai_conversation_messages` with composite indexes and strict `(auth.uid(), app_users.role)` RLS policies.
+
+---
+
+## 14. API Endpoints
+
+All routes are served by `server.ts` on port `3000`.
+
+### System & Database Diagnostics
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/config` | Public | Exposes safe client Supabase URL/Anon key config |
+| `GET` | `/api/health` | Public | Express service health check |
+| `GET` | `/api/db/health`, `/api/db/status` | Public | Supabase PostgreSQL connectivity status |
+| `GET` | `/api/db/diagnostics` | Public | Detailed database diagnostics |
+| `POST` | `/api/db/test-connection` | Public | Verifies active database connection |
+
+### Authentication & Identity
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/auth/common-login` | Public | Unified login via Email or Hospital ID (`P`/`D`/`S`) |
+| `POST` | `/api/auth/common-register` | Public | Unified signup for Patient, Doctor, or Staff (Admin excluded) |
+| `POST` | `/api/auth/login` | Public | Role-aware credential login |
+| `POST` | `/api/auth/patient/login` | Public | Patient-specific credential login |
+| `POST` | `/api/auth/register` | Public | Registration endpoint |
+| `POST` | `/api/auth/oauth/resolve` | Public | Resolves Google OAuth user against `app_users` |
+| `POST` | `/api/auth/oauth/complete-profile` | Public | Completes onboarding for Google OAuth patients |
+| `POST` | `/api/auth/refresh` | Public | Refreshes Supabase JWT using refresh token |
+| `GET` | `/api/auth/verify` | Bearer JWT | Verifies current authenticated session |
+| `POST` | `/api/auth/logout` | Public | Signs out active session |
+| `POST` | `/api/auth/forgot-password` | Public | Initiates password recovery flow |
+| `POST` | `/api/auth/verify-code` | Public | Verifies recovery code |
+| `POST` | `/api/auth/reset-password` | Public | Completes password reset |
+| `POST` | `/api/auth/patient/change-password` | Public / Temp Token | Updates patient password on first-login requirement |
+| `POST` | `/api/auth/update-role` | Admin JWT | Administrative role update |
+| `GET` / `POST` | `/api/user/preferences` | Optional / Bearer JWT | Reads and persists `app_users.preferences` JSONB |
+
+### Patient Portal & Appointment Booking
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/patient/dashboard` | Patient JWT | Returns patient profile, appointments, encounters, labs, prescriptions, feedback |
+| `POST` | `/api/patient/feedback` | Patient JWT | Submits 6-dimension care experience feedback |
+| `GET` | `/api/booking/branches` | Public | Lists hospital branches |
+| `GET` | `/api/booking/specialties` | Public | Lists active medical specialties |
+| `GET` | `/api/booking/doctors` | Public | Searches active doctors (`silver_doctors_public`) |
+| `GET` | `/api/booking/availability` | Public | Computes conflict-free clinic slots in `Asia/Kolkata` |
+| `POST` | `/api/booking/create` | Patient JWT | Books appointment with conflict & timezone validation |
+| `POST` | `/api/booking/cancel` | Patient JWT | Cancels an owned patient appointment |
+
+### Doctor Clinical Operations
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/doctor/overview` | Doctor JWT | Physician consult agenda, ward patients, pending labs, stats |
+| `POST` | `/api/doctor/sign-lab` | Bearer JWT | Electronically signs off a diagnostic lab result |
+| `POST` | `/api/doctor/encounter` | Bearer JWT | Creates clinical encounter & e-prescription |
+| `GET` | `/api/doctor/staff-candidates` | Bearer JWT | Lists available nursing/clinical staff for assignment |
+| `GET` | `/api/doctor/ward-beds` | Bearer JWT | Lists ward bed occupancy status |
+| `POST` | `/api/doctor/assign-staff` | Bearer JWT | Assigns clinical staff to a patient/doctor shift |
+| `GET` | `/api/doctor/patient-assignments/:patientId` | Bearer JWT | Lists staff assignments for a specific patient |
+
+### Clinical Staff & Ward Operations
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/staff/overview` | Staff JWT | Ward bed grid, triage queue, shift overview |
+| `GET` | `/api/staff/my-assignments` | Bearer JWT | Returns authenticated staff member's shift assignments |
+| `POST` | `/api/staff/rooms/update-status` | Bearer JWT | Updates ward bed/room status (`Occupied`, `Available`, `Cleaning`, etc.) |
+| `POST` | `/api/staff/assignments/update` | Bearer JWT | Updates shift assignment status (alias: `/api/staff/assignment-status`) |
+| `POST` | `/api/staff/log-vitals` | Bearer JWT | Logs patient vital signs (HR, BP, SpO2, Temp) |
+
+### Admin Executive Operations & Governance
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/admin/overview` | Admin JWT | High-level executive metrics and department capacity |
+| `GET` | `/api/admin/dashboard-stats` | Admin JWT | Date-filtered KPIs (`?date=YYYY-MM-DD`, `Asia/Kolkata`, alias: `/api/admin/daily-analytics`) |
+| `GET` | `/api/admin/feedback-analytics` | Admin JWT | Aggregated multi-dimensional patient feedback & sentiment analytics |
+| `GET` | `/api/admin/roster` | Admin JWT | Date-synchronized doctor and staff duty roster |
+| `GET` | `/api/admin/users` | Admin JWT | Account-to-employee directory with verified mapping states |
+| `POST` | `/api/admin/users/update-role` | Admin JWT | Updates user role with clinical ID archiving & audit logging |
+| `GET` | `/api/admin/audit-logs` | Admin JWT | Immutable administrative audit ledger |
+| `POST` | `/api/admin/broadcast` | Admin JWT | Dispatches operational broadcast announcement |
+
+### Role-Specific AI Chat & Isolated Conversations
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/ai/chat` | Optional / Bearer JWT | Hybrid RAG + Live Silver DB chat endpoint with server-derived RBAC & conversation persistence |
+| `GET` | `/api/ai/conversations` | Bearer JWT | Lists conversations owned exclusively by `(user_id, role)` |
+| `POST` | `/api/ai/conversations` | Bearer JWT | Creates a new isolated conversation with unique `mediai-<role>-<uuid>` session ID |
+| `GET` | `/api/ai/conversations/:id` | Bearer JWT (Owner) | Fetches owned conversation & messages (`403` on cross-account/role access) |
+| `DELETE` | `/api/ai/conversations/:id` | Bearer JWT (Owner) | Deletes owned conversation, messages, and upstream Railway session |
+| `DELETE` | `/api/ai/session/:sessionId` | Optional / Owner | Resets a Railway session (blocked with `403` if owned by another user/role) |
+
+### Admin RAG Knowledge Base Management
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/admin/rag/documents` | Admin JWT | Lists documents with category/search filters and per-folder counts |
+| `GET` | `/api/admin/rag/documents/:id` | Admin JWT | Fetches single document metadata and processing status |
+| `GET` | `/api/admin/rag/documents/:id/preview-url` | Admin JWT | Generates a 60-second signed Supabase Storage preview URL |
+| `POST` | `/api/admin/rag/documents/upload` | Admin JWT | Multipart PDF/DOCX upload (`file`, `category`, `title`, `description`), chunking & embedding |
+| `POST` | `/api/admin/rag/documents/:id/reprocess` | Admin JWT | Re-extracts, re-chunks, and re-embeds an existing document |
+| `DELETE` | `/api/admin/rag/documents/:id` | Admin JWT | Deletes storage file, metadata, and cascaded vector chunks |
+
+---
+
+## 15. Installation & Environment Configuration
 
 ### Prerequisites
 - **Node.js**: v20+ or v22 LTS
-- **Package Manager**: `npm` (v10+)
-- **Supabase Account**: An active Supabase project with PostgreSQL 15+
+- **npm**: v10+
+- **Supabase Project**: PostgreSQL 15+ with `pgvector` extension enabled
+- **Railway Advanced RAG Service**: Running FastAPI endpoint exposing `/api/rag/chat` and `/api/rag/embed`
 
-### Installation & Startup
+### Environment Variables (`.env`)
+Copy `.env.example` to `.env` and populate values. Never commit real secrets to version control.
 
-1. **Install Dependencies**:
-   ```bash
-   npm install
-   ```
+| Variable | Required | Scope | Description |
+| :--- | :---: | :--- | :--- |
+| `SUPABASE_URL` *(or `VITE_SUPABASE_URL`)* | **Yes** | Server / Client | Supabase project HTTPS URL |
+| `SUPABASE_ANON_KEY` *(or `VITE_SUPABASE_ANON_KEY`)* | **Yes** | Server / Client | Supabase public anonymous key |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | Server Only | Confidential service-role key for `server.ts` admin operations |
+| `RAG_API_BASE_URL` *(or `RAG_API_URL`)* | **Yes** | Server Only | Base URL of the Railway Advanced RAG FastAPI service (e.g. `https://advancerag-production.up.railway.app`) |
+| `RAG_API_KEY` *(or `RAILWAY_RAG_API_KEY`)* | **Yes** | Server Only | Bearer secret authenticating MediAI server calls to Railway RAG |
+| `DATABASE_URL` | Optional | Server Only | Direct/pooled PostgreSQL connection string for CLI migrations |
+| `GEMINI_API_KEY` | Optional | Server Only | Optional fallback for Gemini `text-embedding-004` if Railway `/api/rag/embed` is absent |
+| `HOSPITAL_TIMEZONE` | Optional | Server Only | IANA hospital timezone (recommended: `Asia/Kolkata`) |
+| `HOSPITAL_INVITE_CODES` | Optional | Server Only | Comma-separated invite tokens for clinical staff onboarding |
+| `ADMIN_INVITATION_CODES` | Optional | Server Only | Comma-separated invite tokens for administrator provisioning |
+| `APP_URL` | Optional | Server Only | Public application origin URL for OAuth redirects |
+| `PORT` | Optional | Server Only | Server listen port (default: `3000`) |
+| `NODE_ENV` | Optional | Server Only | `development` or `production` |
 
-2. **Start the Development Server**:
-   ```bash
-   npm run dev
-   ```
-   The application starts on `http://localhost:3000` with hot-module reloading and integrated Express API middleware.
+### Local Setup & Commands
 
-3. **Type Checking & Code Quality**:
-   ```bash
-   npm run lint
-   ```
-   Runs TypeScript compiler verification (`tsc --noEmit`) to confirm zero type errors.
+```bash
+# 1. Install dependencies
+npm install
 
-4. **Automated Unit & Integration Test Suites**:
-   - **Combined Test Suite** (25 passing tests):
-     ```bash
-     npm run test
-     ```
-     Executes both:
-     - `tests/bookingValidation.test.ts` (17 tests): Slot boundary validation, timezone drift (`Asia/Kolkata`), duplicate booking prevention, and doctor onboarding.
-     - `tests/aiChatbot.test.ts` (8 tests): Chat input sanitization, acute emergency symptom directives, approved hospital directory grounding, visiting hours policies, patient schedule privacy, and preference isolation without affecting clinical data.
+# 2. Start full-stack dev server (Express API + Vite middleware on http://localhost:3000)
+npm run dev
 
-5. **End-to-End Verification Suites**:
-   - **Unified Auth & RBAC Verification Suite** (20 tests):
-     ```bash
-     node scripts/test_unified_auth_flow.js
-     ```
-     Verifies common login, role auto-routing, default patient assignment, self-elevation prevention, and admin governance.
-   - **Admin Governance & Database Sync Suite** (24 tests):
-     ```bash
-     node scripts/test_admin_role_change.js
-     ```
-     Tests administrative user directory querying, role elevation, Supabase `app_users` synchronization, and audit logging.
+# 3. Run TypeScript static type checking
+npm run lint
 
-6. **Production Build**:
-   ```bash
-   npm run build
-   ```
-   Compiles the frontend bundle into `/dist` via Vite.
+# 4. Run all 89 automated unit & integration tests (requires server running on port 3000)
+npm run test
 
----
+# 5. Build production frontend bundle into /dist
+npm run build
 
-## Recent Pull Requests & Feature Changelog
+# 6. Run production server
+NODE_ENV=production npm run start
+```
 
-### PR #1 — Unified Authentication & Common Login Flow
-- **Single Entry Point (`POST /api/auth/common-login`)**: Single unified form accepting Patient ID or official hospital email.
-- **Dynamic Role Recognition**: Intelligent regex detection routes users directly to their designated dashboard.
-- **Google SSO Integration (`POST /api/auth/google`)**: One-click Google authentication with default assignment to `'patient'`.
-
-### PR #2 — Public Registration Security Hardening
-- **Strict Default Patient Enrollment (`POST /api/auth/common-register`)**: Eliminated public self-assignment of privileged roles.
-- **Surface Area Reduction**: Removed `<RoleSelector />` from public registration.
-
-### PR #3 — Specialized Operational Workspaces & Clinical Dashboards
-- **Dedicated Role Workspaces**: Implemented `DoctorDashboard.tsx`, `StaffDashboard.tsx`, `AdminDashboard.tsx`, and `PatientDashboard.tsx`.
-
-### PR #4 — Administrative User Governance & Audit Ledger
-- **Role Elevation Middleware (`requireAdminRole`)**: Guarded `/api/admin/users`, `/api/admin/users/update-role`, and `/api/admin/audit-logs`.
-- **Clinical ID Archiving**: Archived clinical identifiers in `historical_identifiers` during transitions.
-
-### PR #5 — Automated Verification Suites & Dependency Optimization
-- **End-to-End Verification**: Created `test_unified_auth_flow.js` and `test_admin_role_change.js`.
-- **Dependency Cleanups**: Removed unnecessary dependencies to streamline container footprint.
-
-### PR #6 — End-to-End Live Supabase Database Integration
-- **Elimination of Fabricated Data**: Audited all pages, services, and backend endpoints to remove static mock arrays and synthetic metrics.
-- **Direct PostgreSQL Connections**: Connected consultation schedules, inpatient rounds, lab queues, and executive metrics to live Supabase tables.
-
-### PR #7 — Medical ID Generation & Streamlined Role-Based Signup
-- **Concurrency-Safe Atomic Hospital ID Allocator**: Generates unique permanent IDs (`P######` for Patients, `D######` for Doctors, `S######` for Staff).
-- **Public Signup Dropdown**: Allows public registration for Patient, Doctor, and Staff roles; Admin role is strictly restricted to internal creation.
-- **Doctor & Staff Form Simplification**: Removed Medical Registration Number from Doctor signup and Staff ID from Staff signup.
-- **Login with Email or ID**: Updated common login to accept both registered emails and generated IDs across all user types.
-
-### PR #8 — AI Hospital Assistant, Clinical Safety Guardrails & User Preferences Persistence
-- **24/7 AI Hospital Assistant**: Slide-out assistant backed by Google Gen AI SDK (`gemini-3.8-flash`) with sub-second verified hospital fallback.
-- **Clinical Emergency Guardrails**: Automated symptom detection routing acute emergencies (chest pain, stroke, breathlessness) to 911 / 24/7 Emergency Room.
-- **Hospital Knowledge Grounding**: Grounded in 10 clinical specialties, 4 regional campuses, and official visiting hours.
-- **User Preference Persistence**: Added `preferences JSONB` to `public.app_users` via non-destructive migration (`20261028000000_add_user_preferences_chatbot.sql`) with GIN indexing.
-- **Non-Destructive Removal**: Assistant can be enabled or removed from the patient portal without altering or deleting any patient clinical records.
-- **Custom Brand Assets**: Added custom SVG vector robot logo (`AiHospitalAssistantLogo.tsx`) and floating action launcher (`AiHospitalAssistantLauncher.tsx`).
-- **Comprehensive Automated Testing**: Added `tests/aiChatbot.test.ts` bringing unit test coverage to 25/25 passing tests.
-
----
-
-## Current Project Status — October 28, 2026
-
-### 1. Architecture & Backend Implementation
-- **Implemented Stack**: React 19 SPA, Node.js/Express server in `server.ts` (with TSX runtime and Vite middleware), and Supabase PostgreSQL with Row Level Security (RLS).
-- **Multi-Role Workspaces**: Four dedicated operational dashboards (**Patient**, **Doctor**, **Clinical Staff**, **Administrator**) with strict role isolation.
-- **AI Hospital Assistant**: Operational 24/7 assistant with Gemini 3.8 Flash, emergency detection, grounded hospital knowledge, quick actions, and user preferences persistence.
-- **Unified Authentication**: Single common login supporting Email Address or ID (`P######`, `D######`, `S######`); streamlined signup for Patient, Doctor, and Staff; Admin role managed via internal governance.
-- **Codebase Verification**: 
-  - **25/25 automated unit & integration tests pass** (`npm run test`).
-  - **20/20 automated unified auth and RBAC verification tests pass** (`node scripts/test_unified_auth_flow.js`).
-  - **24/24 admin role governance and database synchronization tests pass** (`node scripts/test_admin_role_change.js`).
-  - **Static type-checking passes cleanly with zero errors** (`npm run lint`).
-  - **Production build succeeds cleanly** (`npm run build`).
-
-### 2. Active Canonical Silver Database Counts
-The Supabase PostgreSQL canonical Silver tables are actively connected to the application:
-
-| Canonical Table | Verified Live Rows | Role in Production Workspaces |
+### Automated Test Suites (`tests/`)
+| Test File | Tests | Coverage |
 | :--- | :---: | :--- |
-| `silver_patients` | **95,085+** | Patient Portal identity mapping, patient demographics, EMR access. |
-| `silver_doctors` | **1,383+** | Booking Wizard catalog, physician profiles, specialty directory (43 specialties). |
-| `silver_staff` | **8,796+** | Inpatient ward operations, nurse lead shifts, clinical roster management. |
-| `silver_appointments` | **634+** | Physician consult agenda, check-in tracking, patient booking calendar. |
-| `silver_encounters` | **158,398+** | Inpatient bed assignments, clinical notes, discharge summaries, vitals triage logs. |
-| `silver_prescriptions` | **279,790+** | Electronic medication orders, dosage tracking, prescription renewals. |
-| `silver_lab_results` | **326,714+** | Diagnostic investigation queue, abnormal flags, electronic physician sign-off. |
-| `silver_feedback` | **127,828+** | Patient satisfaction telemetry, wait-time analytics, verified comments. |
-| `silver_staff_assignment` | **Schema Defined** | Exact 14-column clinical staff assignment ledger. |
-| `app_users` | **Active** | 1:1 mapped identity store with Supabase Auth (`auth.users`), RBAC roles, `preferences` JSONB, audit logs. |
+| `tests/bookingValidation.test.ts` | 17 | Slot boundaries, `Asia/Kolkata` timezone validation, conflict checks |
+| `tests/aiChatbot.test.ts` | 8 | Input sanitization, emergency guardrails, directory grounding, preferences |
+| `tests/adminDashboardAnalytics.test.ts` | 15 | Date-filtered Admin KPIs, department stats, status breakdowns |
+| `tests/googlePatientAuth.test.ts` | 9 | Google OAuth resolution, onboarding, default patient role isolation |
+| `tests/hybridRagQuery.test.ts` | 17 | Intent classification (`live_db`/`static_rag`/`hybrid`), schedule parsing, live DB RBAC |
+| `tests/roleBasedRag.test.ts` | 19 | Role category matrix, PDF/DOCX validation, chunking, Railway embeddings, RBAC retrieval |
+| `tests/roleChatbotsIsolation.test.ts` | 4 | Four distinct chatbot profiles, unique session IDs, account-switch isolation, `403` enforcement |
+| **Total** | **89** | Executed via `npm run test` (`tsx --test tests/*.test.ts`) |
+
+Additional verification scripts are available in `scripts/` (e.g., `node scripts/test_unified_auth_flow.js`, `node scripts/test_admin_role_change.js`).
 
 ---
 
-## Deployment & GitHub Publishing
+## 16. Deployment Architecture
 
-### Publishing to GitHub
-1. Initialize git (if not already initialized):
-   ```bash
-   git init
-   git add .
-   git commit -m "feat: complete MediAI platform with AI Hospital Assistant and unified authentication"
-   ```
-2. Link your remote repository and push:
-   ```bash
-   git remote add origin https://github.com/[your-organization]/[your-repo].git
-   git branch -M main
-   git push -u origin main
-   ```
+```mermaid
+flowchart LR
+    Users["Hospital Users<br/>(Patients · Doctors · Staff · Admins)"] -- "HTTPS" --> AppHost["Cloud Run / Container Host<br/>Node.js + TSX (server.ts)<br/>Serves Vite /dist + Express /api/*<br/>Port 3000"]
 
-### Production Deployment
-- **Container / Cloud Run / Node Host**:
-  - Start command: `npm run start` (or `tsx server.ts`).
-  - Set `NODE_ENV=production`.
-  - Ensure all environment variables listed in [Environment Configuration](#environment-configuration) are injected via the hosting provider's secure secret manager.
-- **Supabase Migration Execution**:
-  - Run `supabase/migrations/20261028000000_add_user_preferences_chatbot.sql` and previous staged migrations using the Supabase CLI (`supabase db push`) or through the Supabase Dashboard SQL Editor during an authorized maintenance window.
+    AppHost -- "TLS · Service Role & JWT Auth" --> SupaCloud["Supabase Cloud<br/>PostgreSQL 15+ (pgvector)<br/>Supabase Auth<br/>Private Storage (rag-documents)"]
+    AppHost -- "HTTPS · Bearer RAG_API_KEY" --> RailCloud["Railway Cloud<br/>FastAPI Advanced RAG<br/>LangChain · FAISS / pgvector<br/>all-MiniLM-L6-v2 · Groq LLM"]
+    RailCloud -- "TLS · match_rag_documents RPC" --> SupaCloud
+```
+
+### Production Checklist
+1. Execute all SQL migrations in `supabase/migrations/` in chronological order in Supabase.
+2. Run `npm run build` to generate the optimized static frontend in `/dist`.
+3. Configure `NODE_ENV=production` and inject all required secrets (`SUPABASE_*`, `RAG_API_BASE_URL`, `RAG_API_KEY`, `HOSPITAL_TIMEZONE`) via your hosting provider's secret manager.
+4. Start the unified production server with `npm run start` (`tsx server.ts`).
+
+---
+
+## 17. Project Folder Structure
+
+```text
+MediAI/
+├── server.ts                                 # Express API server, auth/RBAC, Hybrid RAG router, KB ingestion, Vite middleware
+├── index.html                                # SPA HTML entry point
+├── package.json                              # Dependencies and scripts (dev, start, build, lint, test)
+├── vite.config.ts                            # Vite + React + Tailwind v4 build config
+├── tsconfig.json                             # TypeScript compiler configuration
+├── metadata.json                             # Application metadata & capabilities
+├── .env.example                              # Environment variable template (no secrets)
+├── mysql_hospital_db_read_only_inventory.sql # Read-only MySQL Bronze/Silver audit script
+├── docs/
+│   ├── Admin_RAG_Guide.docx                  # Comprehensive 12-domain Admin knowledge document
+│   └── railway_role_based_rag_extension.md   # Railway FastAPI ChatRequest, pgvector RPC & /api/rag/embed contract
+├── public/
+│   └── assets/                               # Static public assets
+├── supabase/
+│   └── migrations/
+│       ├── 20261017000000_medi_ai_canonical_migration.sql
+│       ├── 20261023000000_canonical_silver_schema_alignment.sql
+│       ├── 20261023000001_canonical_silver_schema_alignment_rollback.sql
+│       ├── 20261028000000_add_user_preferences_chatbot.sql
+│       ├── 20261130000000_role_based_rag_knowledge_base.sql
+│       ├── 20261201000000_add_admin_rag_category.sql
+│       └── 20261202000000_role_specific_ai_conversations.sql
+├── src/
+│   ├── App.tsx                               # Top-level routing, role confinement, logout chat cleanup
+│   ├── main.tsx                              # React entry point
+│   ├── index.css                             # Tailwind CSS v4 global stylesheet
+│   ├── config/
+│   │   └── roleChatbots.ts                   # Distinct chatbot profiles for patient, doctor, staff, admin, guest
+│   ├── components/
+│   │   ├── PatientDashboard.tsx              # Patient portal, EMR, feedback, Patient AI workspace
+│   │   ├── DoctorDashboard.tsx               # Clinical consults, inpatient rounds, lab sign-off, staff assignment
+│   │   ├── StaffDashboard.tsx                # Ward bed matrix, triage intake, vitals logging, shift assignments
+│   │   ├── AdminDashboard.tsx                # Date-filtered KPIs, feedback analytics, roster, user governance, KB
+│   │   ├── AppointmentBookingWizard.tsx      # Multi-step conflict-free appointment booking flow
+│   │   ├── AiHospitalAssistant.tsx           # Reusable role-aware chatbot shell + isolated conversation drawer
+│   │   ├── AiHospitalAssistantLauncher.tsx   # Floating role-specific launcher button
+│   │   ├── AiHospitalAssistantLogo.tsx       # Custom SVG MediAI robot emblem
+│   │   ├── chatbots/
+│   │   │   ├── PatientAiAssistant.tsx        # Dedicated Patient AI Assistant & launcher
+│   │   │   ├── DoctorAiAssistant.tsx         # Dedicated Doctor AI Assistant & launcher
+│   │   │   ├── StaffAiAssistant.tsx          # Dedicated Staff AI Assistant & launcher
+│   │   │   └── AdminAiAssistant.tsx          # Dedicated Admin AI Assistant & launcher
+│   │   ├── KnowledgeBaseManager.tsx          # Admin 5-category RAG folder browser & status filters
+│   │   ├── KnowledgeBaseUploadModal.tsx      # Admin PDF/DOCX upload & category assignment modal
+│   │   ├── KnowledgeBaseDocumentModal.tsx    # Document metadata inspection & signed preview modal
+│   │   ├── LoginScreen.tsx                   # Unified email / hospital ID login + Google SSO
+│   │   ├── SignupScreen.tsx                  # Streamlined Patient / Doctor / Staff registration
+│   │   ├── ForgotPasswordScreen.tsx          # Password recovery flow
+│   │   ├── ChangePasswordScreen.tsx          # First-login password update screen
+│   │   ├── AuthCallback.tsx                  # OAuth callback handler
+│   │   ├── GoogleOnboardingScreen.tsx        # Guided onboarding for new Google OAuth patients
+│   │   ├── ArchitectureInfoModal.tsx         # Medallion & roadmap architecture viewer
+│   │   ├── LeftBrandPanel.tsx                # Brand showcase panel
+│   │   ├── PatientJourneyAnimation.tsx       # Healthcare visual animation
+│   │   ├── PasswordStrengthIndicator.tsx     # Password validation indicator
+│   │   ├── RoleSelector.tsx                  # Role selection UI helper
+│   │   └── ErrorBoundary.tsx                 # React error boundary
+│   ├── server/
+│   │   ├── supabase.ts                       # Server-side Supabase service-role client initialization
+│   │   ├── authSecurity.ts                   # Password hashing & auth security utilities
+│   │   ├── bookingValidation.ts              # IANA hospital timezone & appointment slot validation
+│   │   ├── hybridRagQuery.ts                 # Intent classifier, live Silver SQL queries & RBAC matrix
+│   │   ├── roleBasedRag.ts                   # PDF/DOCX validation, chunking, embeddings, pgvector/FTS retrieval
+│   │   └── aiConversations.ts                # Server-side per-user/per-role conversation ownership store
+│   ├── services/
+│   │   ├── apiConfig.ts                      # API endpoint configuration
+│   │   ├── supabaseClient.ts                 # Browser Supabase Auth client
+│   │   ├── authService.ts                    # Login, signup, JWT refresh, session & AI storage cleanup
+│   │   ├── patientService.ts                 # Patient portal & booking API client
+│   │   ├── adminService.ts                   # Admin analytics, roster, governance & audit API client
+│   │   ├── aiChatService.ts                  # Role-isolated AI chat & conversation CRUD client
+│   │   └── knowledgeBaseService.ts           # Admin RAG document management API client
+│   ├── data/
+│   │   └── roles.ts                          # Hospital role metadata & labels
+│   ├── types/
+│   │   ├── auth.ts                           # Role types, AuthUser, Bronze/Silver schema definitions
+│   │   └── patient.ts                        # Patient EMR, appointment, lab, prescription & feedback types
+│   └── utils/
+│       ├── sanitizer.ts                      # Input sanitization helpers
+│       └── validation.ts                     # Form & credential validation rules
+├── tests/
+│   ├── adminDashboardAnalytics.test.ts       # Admin date-filtered KPI tests
+│   ├── aiChatbot.test.ts                     # Chatbot guardrails & preference tests
+│   ├── bookingValidation.test.ts             # Timezone & slot boundary tests
+│   ├── googlePatientAuth.test.ts             # Google OAuth patient flow tests
+│   ├── hybridRagQuery.test.ts                # Hybrid RAG & live DB authorization tests
+│   ├── roleBasedRag.test.ts                  # Role-based RAG ingestion, embeddings & retrieval tests
+│   └── roleChatbotsIsolation.test.ts         # Multi-role chatbot & conversation isolation E2E tests
+└── scripts/                                  # Standalone auth, OAuth, and DB verification scripts
+```
+
+---
+
+## 18. Future Enhancements
+
+- **Gold Layer Power BI Analytics**: Materialize `gold_hospital_operations_kpis` views in PostgreSQL and connect Microsoft Power BI via DirectQuery for longitudinal executive BI reporting.
+- **Automated Bronze-to-Silver ETL Pipelines**: Schedule incremental ingestion pipelines syncing enterprise `hospital_db` Bronze records into Supabase Silver tables with data-quality monitoring.
+- **Real-Time Ward & Clinical Notifications**: Stream live bed occupancy transitions, critical lab alerts, and triage queue updates to Doctor and Staff dashboards via Supabase Realtime / WebSockets.
+- **HL7 FHIR / EHR Interoperability**: Add standardized FHIR R4 import/export endpoints for patients, encounters, prescriptions, and diagnostic reports.
+- **Multi-Language Patient AI & Accessibility**: Expand the Patient AI Assistant to support multilingual hospital guides and voice-assisted accessibility.
+- **Automated End-to-End Browser Regression Suite**: Add headless browser verification covering multi-role login switching, booking wizard flows, and Knowledge Base uploads in CI/CD.
 
 ---
 
 ## License & Compliance Notice
 
-This software is designed for healthcare administrative demonstration and clinical operational workflows. Ensure strict compliance with **HIPAA**, **HITECH**, **GDPR**, or relevant regional medical data privacy legislation before deploying to clinical production environments with real Patient Health Information (PHI).
+This software is built for healthcare clinical operations and administrative workflows. Ensure full compliance with **HIPAA**, **HITECH**, **GDPR**, or applicable regional health-data regulations—including Business Associate Agreements (BAAs), encryption key governance, and audit retention policies—before processing live Protected Health Information (PHI) in clinical production environments.
