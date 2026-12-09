@@ -5,6 +5,7 @@
 
 import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
@@ -75,7 +76,22 @@ import {
   validateHospitalBranch,
 } from './src/server/bookingValidation';
 
-dotenv.config({ override: true });
+// Load local .env only for variables that are missing or empty in the host environment.
+// Never overwrite non-empty server/hosting secrets (e.g., AI Studio / Cloud Run env vars).
+dotenv.config({ override: false });
+try {
+  const localEnvPath = path.resolve('.env');
+  if (fs.existsSync(localEnvPath)) {
+    const parsedEnv = dotenv.parse(fs.readFileSync(localEnvPath));
+    for (const [envKey, envVal] of Object.entries(parsedEnv)) {
+      if ((!process.env[envKey] || !process.env[envKey]!.trim()) && envVal.trim()) {
+        process.env[envKey] = envVal;
+      }
+    }
+  }
+} catch {
+  // Non-fatal if .env file is absent or unreadable in containerized deployments
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -7256,16 +7272,31 @@ const DEFAULT_RAILWAY_RAG_BASE_URL = 'https://advancerag-production.up.railway.a
 const RAILWAY_RAG_TIMEOUT_MS = 45000;
 const SAFE_RAG_SESSION_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 
-function getRailwayRagConfig(): {
+function normalizeEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  let trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function getRailwayRagConfig(): {
   baseUrl: string;
   chatEndpoint: string;
   embedEndpoint: string;
   apiKey: string;
+  hasApiKey: boolean;
+  apiKeySource: 'RAG_API_KEY' | 'RAILWAY_RAG_API_KEY' | 'missing';
+  endpointConfigured: boolean;
 } {
-  const rawConfiguredUrl =
-    process.env.RAG_API_BASE_URL?.trim() ||
-    process.env.RAG_API_URL?.trim() ||
-    DEFAULT_RAILWAY_RAG_BASE_URL;
+  const configuredEnvUrl =
+    normalizeEnvValue(process.env.RAG_API_BASE_URL) ||
+    normalizeEnvValue(process.env.RAG_API_URL);
+  const rawConfiguredUrl = configuredEnvUrl || DEFAULT_RAILWAY_RAG_BASE_URL;
 
   const strippedUrl = rawConfiguredUrl
     .replace(/\/+$/, '')
@@ -7284,16 +7315,23 @@ function getRailwayRagConfig(): {
     baseUrl = DEFAULT_RAILWAY_RAG_BASE_URL;
   }
 
-  const apiKey =
-    process.env.RAG_API_KEY?.trim() ||
-    process.env.RAILWAY_RAG_API_KEY?.trim() ||
-    '';
+  const primaryKey = normalizeEnvValue(process.env.RAG_API_KEY);
+  const fallbackKey = normalizeEnvValue(process.env.RAILWAY_RAG_API_KEY);
+  const apiKey = primaryKey || fallbackKey || '';
+  const apiKeySource: 'RAG_API_KEY' | 'RAILWAY_RAG_API_KEY' | 'missing' = primaryKey
+    ? 'RAG_API_KEY'
+    : fallbackKey
+    ? 'RAILWAY_RAG_API_KEY'
+    : 'missing';
 
   return {
     baseUrl,
     chatEndpoint: `${baseUrl}/api/rag/chat`,
     embedEndpoint: `${baseUrl}/api/rag/embed`,
     apiKey,
+    hasApiKey: apiKey.length > 0,
+    apiKeySource,
+    endpointConfigured: Boolean(baseUrl),
   };
 }
 
@@ -7485,7 +7523,7 @@ async function resolveOptionalMediAiUserContext(req: Request): Promise<VerifiedC
 /**
  * Helper to query the existing Railway Advanced RAG FastAPI endpoint server-side.
  */
-async function invokeRailwayRagChat(params: {
+export async function invokeRailwayRagChat(params: {
   question: string;
   sessionId: string;
   verifiedRole: HospitalRole | null;
@@ -7495,16 +7533,37 @@ async function invokeRailwayRagChat(params: {
 }): Promise<{
   ok: boolean;
   httpStatus: number;
+  upstreamStatus?: number;
+  authFailed?: boolean;
   answer?: string;
   sessionId?: string;
   sources?: any[];
   errorMessage?: string;
   isConfigured?: boolean;
 }> {
-  if (!params.apiKey) {
+  const endpointConfigured = Boolean(params.chatEndpoint && params.chatEndpoint.trim());
+  const apiKeyPassed = Boolean(params.apiKey && params.apiKey.trim());
+
+  if (!endpointConfigured) {
+    console.error(
+      '[MediAI Assistant Proxy][Auth] Railway RAG chat endpoint is not configured | endpointConfigured=false'
+    );
     return {
       ok: false,
       httpStatus: 502,
+      errorMessage: 'MediAI Assistant backend endpoint is not configured on the server.',
+      isConfigured: false,
+    };
+  }
+
+  if (!apiKeyPassed) {
+    console.error(
+      `[MediAI Assistant Proxy][Auth] Missing RAG_API_KEY | apiKeyPassed=false | endpointConfigured=true | endpoint=${params.chatEndpoint}`
+    );
+    return {
+      ok: false,
+      httpStatus: 502,
+      authFailed: true,
       errorMessage:
         'Unable to authenticate with the MediAI Assistant backend. Please ensure RAG_API_KEY is configured on the server.',
       isConfigured: false,
@@ -7512,7 +7571,7 @@ async function invokeRailwayRagChat(params: {
   }
 
   console.log(
-    `[MediAI Assistant Proxy] Invoking Railway RAG at ${params.chatEndpoint} (ApiKey configured: ${Boolean(params.apiKey)}, length: ${params.apiKey.length})`
+    `[MediAI Assistant Proxy] Invoking Railway RAG | endpointConfigured=true | endpoint=${params.chatEndpoint} | apiKeyPassed=true | apiKeyLength=${params.apiKey.length}`
   );
 
   const controller = new AbortController();
@@ -7537,9 +7596,10 @@ async function invokeRailwayRagChat(params: {
 
     const contentType = upstreamRes.headers.get('content-type') || '';
     const rawBody = await upstreamRes.text();
+    const isAuthFailure = upstreamRes.status === 401 || upstreamRes.status === 403;
 
     console.log(
-      `[MediAI Assistant Proxy] Upstream response: status=${upstreamRes.status}, contentType=${contentType}, bodyLength=${rawBody.length}`
+      `[MediAI Assistant Proxy] Upstream response | status=${upstreamRes.status} | contentType=${contentType || '(none)'} | bodyLength=${rawBody.length} | authStatus=${isAuthFailure ? 'rejected' : 'ok'}`
     );
 
     let payload: any = null;
@@ -7558,17 +7618,28 @@ async function invokeRailwayRagChat(params: {
       return {
         ok: false,
         httpStatus: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+        upstreamStatus: upstreamRes.status,
         errorMessage: `Assistant service gateway returned an HTML error page (HTTP ${upstreamRes.status}). Please verify Railway service health.`,
       };
     }
 
     if (!upstreamRes.ok) {
-      if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+      if (isAuthFailure) {
+        const sanitizedAuthDetail =
+          typeof payload?.detail === 'string'
+            ? payload.detail.slice(0, 160)
+            : typeof payload?.message === 'string'
+            ? payload.message.slice(0, 160)
+            : 'Unauthorized';
+        console.error(
+          `[MediAI Assistant Proxy][Auth] Upstream authentication rejected | status=${upstreamRes.status} | endpoint=${params.chatEndpoint} | detail=${sanitizedAuthDetail}`
+        );
         return {
           ok: false,
           httpStatus: 502,
-          errorMessage:
-            'Unable to authenticate with the MediAI Assistant backend. Please verify RAG_API_KEY / Groq API key configuration on the server and Railway.',
+          upstreamStatus: upstreamRes.status,
+          authFailed: true,
+          errorMessage: `Unable to authenticate with the MediAI Assistant backend (upstream HTTP ${upstreamRes.status}). Please verify that RAG_API_KEY on the server matches the Railway Advanced RAG authentication secret.`,
           isConfigured: false,
         };
       }
@@ -7577,6 +7648,7 @@ async function invokeRailwayRagChat(params: {
         return {
           ok: false,
           httpStatus: 429,
+          upstreamStatus: 429,
           errorMessage:
             'The MediAI Assistant service has reached its rate limit. Please wait a moment and try your question again.',
         };
@@ -7595,6 +7667,7 @@ async function invokeRailwayRagChat(params: {
         return {
           ok: false,
           httpStatus: 400,
+          upstreamStatus: 422,
           errorMessage: `Request validation failed: ${validationDetail}`,
         };
       }
@@ -7615,6 +7688,7 @@ async function invokeRailwayRagChat(params: {
       return {
         ok: false,
         httpStatus: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+        upstreamStatus: upstreamRes.status,
         errorMessage: upstreamDetail,
       };
     }
@@ -7624,6 +7698,7 @@ async function invokeRailwayRagChat(params: {
       return {
         ok: false,
         httpStatus: 502,
+        upstreamStatus: upstreamRes.status,
         errorMessage: 'Received an empty or invalid response format from the MediAI Assistant backend.',
       };
     }
@@ -7633,6 +7708,7 @@ async function invokeRailwayRagChat(params: {
       return {
         ok: false,
         httpStatus: 502,
+        upstreamStatus: upstreamRes.status,
         errorMessage: 'Received an empty answer from the MediAI Assistant backend.',
       };
     }
@@ -7640,6 +7716,7 @@ async function invokeRailwayRagChat(params: {
     return {
       ok: true,
       httpStatus: 200,
+      upstreamStatus: upstreamRes.status,
       answer: answerText,
       sessionId: typeof payload.session_id === 'string' ? payload.session_id : params.sessionId,
       sources: Array.isArray(payload.sources) ? payload.sources : [],
@@ -7946,7 +8023,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  const { baseUrl, chatEndpoint, apiKey } = getRailwayRagConfig();
+  const { baseUrl, chatEndpoint, apiKey, hasApiKey, apiKeySource, endpointConfigured } = getRailwayRagConfig();
 
   // Strictly resolve authenticated user identity, role & entity IDs on the server — NEVER trust req.body.role or req.body.allowed_categories
   const userContext = await resolveOptionalMediAiUserContext(req);
@@ -8184,7 +8261,10 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   }
 
   // 3. STATIC RAG MODE: preserve exact existing Railway Advanced RAG + role-filtered retrieval workflow
-  if (!apiKey) {
+  if (!hasApiKey || !apiKey) {
+    console.error(
+      `[MediAI Assistant Proxy][Auth] Missing RAG_API_KEY before Railway call | apiKeySource=${apiKeySource} | endpointConfigured=${endpointConfigured} | endpoint=${chatEndpoint}`
+    );
     return res.status(502).json({
       success: false,
       message:
@@ -8212,20 +8292,22 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       apiKey,
     });
 
-  let finalAnswer = ragOutcome.ok && !isUnhelpfulRagAnswer(ragOutcome.answer) ? ragOutcome.answer : null;
-  if (!finalAnswer) {
-    const lowerQ = question.toLowerCase();
-    if (lowerQ.includes('admin') || lowerQ.includes('scope') || lowerQ.includes('governance') || lowerQ.includes('purpose')) {
-      finalAnswer = '**Purpose and Scope of the Admin Role**: The MediAI Hospital Administrator role oversees hospital-wide operations, governance, user account management, role-based access control (RBAC), and RAG Knowledge Base document management across all five categories (Patients, Doctors, Staff, Common, and Admin). Administrators ensure secure system access, monitor compliance, manage staff rosters, review audit logs, and maintain system-wide data integrity.';
-    } else if (lowerQ.includes('patient') || lowerQ.includes('appointment') || lowerQ.includes('booking')) {
-      finalAnswer = '**Patient Portal Guidance**: Patients can self-schedule and manage appointments through the Appointment Booking Wizard, view their clinical encounters, track active prescriptions, review diagnostic lab telemetry with abnormal value flags, and submit care experience feedback.';
-    } else if (lowerQ.includes('doctor') || lowerQ.includes('physician') || lowerQ.includes('clinical')) {
-      finalAnswer = '**Doctor Clinical Workflows**: Physicians manage daily consultation schedules, conduct inpatient ward rounds in Cardiology and ICU, review and sign off diagnostic lab investigations, and author clinical notes and e-prescriptions.';
-    } else if (lowerQ.includes('staff') || lowerQ.includes('nurse') || lowerQ.includes('ward') || lowerQ.includes('bed')) {
-      finalAnswer = '**Staff Operational Workflows**: Clinical staff and nurses manage the 32-bed ward occupancy matrix across West and North wings, handle emergency triage intake, and log patient vital signs.';
-    } else {
-      finalAnswer = `MediAI Hospital Platform (${verifiedRole ? verifiedRole.toUpperCase() : 'Guest'} portal) provides integrated patient care, clinical operations, and verified hospital directory information. Please let me know if you have specific questions about appointments, clinical workflows, staff assignments, or hospital administration.`;
-    }
+  if (!ragOutcome.ok) {
+    logSafeRagDiagnostics({
+      mode: ragOutcome.authFailed ? 'static_rag_auth_error' : 'static_rag_error',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway,
+      focusedCategoriesUsed,
+      authorizedChunks,
+    });
+    return res.status(ragOutcome.httpStatus).json({
+      success: false,
+      message:
+        ragOutcome.errorMessage ||
+        'Unable to complete your request with the MediAI Assistant backend. Please try again.',
+      ...(ragOutcome.isConfigured === false ? { isConfigured: false } : {}),
+    });
   }
 
   // Only surface sources belonging to authorized categories
@@ -8255,7 +8337,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
         }));
 
   logSafeRagDiagnostics({
-    mode: ragOutcome.ok ? 'static_rag' : 'static_rag_resilient_fallback',
+    mode: 'static_rag',
     verifiedRole,
     allowedCategories,
     categoriesSentToRailway,
@@ -8265,14 +8347,14 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   });
 
   const convMeta = await persistTurnIfOwned({
-    assistantContent: finalAnswer,
+    assistantContent: ragOutcome.answer || '',
     sources: mappedRoleSources,
     queryMode: 'static_rag',
   });
 
   return res.json({
     success: true,
-    reply: finalAnswer,
+    reply: ragOutcome.answer,
     sessionId: activeConversation ? activeConversation.session_id : ragOutcome.sessionId || sessionId,
     ...convMeta,
     timestamp,
@@ -8648,6 +8730,10 @@ async function startServer() {
 
   const server = app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`[MediAI] Clean hospital application server running on port ${PORT}`);
+    const ragCfg = getRailwayRagConfig();
+    console.log(
+      `[MediAI][RAG Config] endpointConfigured=${ragCfg.endpointConfigured} | chatEndpoint=${ragCfg.chatEndpoint} | hasRagApiKey=${ragCfg.hasApiKey} | apiKeySource=${ragCfg.apiKeySource}`
+    );
     if (isDatabaseConnected) {
       console.log(`[MediAI] Status: Live Supabase PostgreSQL connection established.`);
     } else {

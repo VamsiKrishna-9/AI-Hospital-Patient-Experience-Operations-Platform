@@ -634,5 +634,123 @@ test('Live Endpoint RBAC Retrieval Matrix: Enforces authorizedCategories per rol
   );
 });
 
+// --- TEST GROUP 6: Railway RAG Authentication & Environment Variable Flow ---
+
+test('Railway RAG Auth Config: Reads RAG_API_KEY, strips surrounding quotes/whitespace, falls back to RAILWAY_RAG_API_KEY, and reports missing state cleanly', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevRagKey = process.env.RAG_API_KEY;
+  const prevRailwayKey = process.env.RAILWAY_RAG_API_KEY;
+  const prevBaseUrl = process.env.RAG_API_BASE_URL;
+  process.env.NODE_ENV = 'test';
+
+  try {
+    const { getRailwayRagConfig } = await import('../server');
+
+    // 1. Exact RAG_API_KEY with accidental quotes & spaces
+    process.env.RAG_API_KEY = '  "quoted_test_secret_value"  ';
+    delete process.env.RAILWAY_RAG_API_KEY;
+    process.env.RAG_API_BASE_URL = 'https://advancerag-production.up.railway.app/api/rag/chat/';
+    const cfg1 = getRailwayRagConfig();
+    assert.equal(cfg1.hasApiKey, true);
+    assert.equal(cfg1.apiKeySource, 'RAG_API_KEY');
+    assert.equal(cfg1.apiKey, 'quoted_test_secret_value');
+    assert.equal(cfg1.chatEndpoint, 'https://advancerag-production.up.railway.app/api/rag/chat');
+    assert.equal(cfg1.endpointConfigured, true);
+
+    // 2. Fallback to RAILWAY_RAG_API_KEY when RAG_API_KEY is empty
+    process.env.RAG_API_KEY = '   ';
+    process.env.RAILWAY_RAG_API_KEY = 'fallback_railway_secret';
+    const cfg2 = getRailwayRagConfig();
+    assert.equal(cfg2.hasApiKey, true);
+    assert.equal(cfg2.apiKeySource, 'RAILWAY_RAG_API_KEY');
+    assert.equal(cfg2.apiKey, 'fallback_railway_secret');
+
+    // 3. Missing both keys
+    delete process.env.RAG_API_KEY;
+    delete process.env.RAILWAY_RAG_API_KEY;
+    const cfg3 = getRailwayRagConfig();
+    assert.equal(cfg3.hasApiKey, false);
+    assert.equal(cfg3.apiKeySource, 'missing');
+    assert.equal(cfg3.apiKey, '');
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevRagKey === undefined) delete process.env.RAG_API_KEY;
+    else process.env.RAG_API_KEY = prevRagKey;
+    if (prevRailwayKey === undefined) delete process.env.RAILWAY_RAG_API_KEY;
+    else process.env.RAILWAY_RAG_API_KEY = prevRailwayKey;
+    if (prevBaseUrl === undefined) delete process.env.RAG_API_BASE_URL;
+    else process.env.RAG_API_BASE_URL = prevBaseUrl;
+  }
+});
+
+test('Railway RAG Auth Flow: Handles missing key, rejects invalid key with upstream 401/403 without secret leak, and authenticates live Railway chat with valid RAG_API_KEY', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'test';
+
+  try {
+    const { getRailwayRagConfig, invokeRailwayRagChat } = await import('../server');
+    const cfg = getRailwayRagConfig();
+
+    // 1. Missing RAG_API_KEY -> 502 + authFailed=true + isConfigured=false
+    const missingOutcome = await invokeRailwayRagChat({
+      question: 'What are the responsibilities of doctors?',
+      sessionId: `mediai-missing-key-${Date.now()}`,
+      verifiedRole: 'doctor',
+      allowedCategories: ['doctors', 'common'],
+      chatEndpoint: cfg.chatEndpoint,
+      apiKey: '',
+    });
+    assert.equal(missingOutcome.ok, false);
+    assert.equal(missingOutcome.httpStatus, 502);
+    assert.equal(missingOutcome.authFailed, true);
+    assert.equal(missingOutcome.isConfigured, false);
+    assert.match(missingOutcome.errorMessage || '', /RAG_API_KEY/i);
+
+    // 2. Invalid RAG_API_KEY -> live Railway HTTP 401/403, secret never leaked
+    const bogusSecret = 'invalid_secret_must_never_leak_98765';
+    const invalidOutcome = await invokeRailwayRagChat({
+      question: 'What are the responsibilities of doctors?',
+      sessionId: `mediai-invalid-key-${Date.now()}`,
+      verifiedRole: 'doctor',
+      allowedCategories: ['doctors', 'common'],
+      chatEndpoint: cfg.chatEndpoint,
+      apiKey: bogusSecret,
+    });
+    assert.equal(invalidOutcome.ok, false);
+    assert.equal(invalidOutcome.httpStatus, 502);
+    assert.ok(
+      invalidOutcome.upstreamStatus === 401 || invalidOutcome.upstreamStatus === 403,
+      `Expected upstream 401 or 403, got ${invalidOutcome.upstreamStatus}`
+    );
+    assert.equal(invalidOutcome.authFailed, true);
+    assert.equal(invalidOutcome.isConfigured, false);
+    assert.equal((invalidOutcome.errorMessage || '').includes(bogusSecret), false);
+
+    // 3. Valid RAG_API_KEY -> live Railway HTTP 200 with grounded answer
+    assert.ok(cfg.hasApiKey, 'Valid RAG_API_KEY must be configured to verify live Railway chat auth');
+    const validOutcome = await invokeRailwayRagChat({
+      question: 'What are the responsibilities of doctors?',
+      sessionId: `mediai-valid-key-${Date.now()}`,
+      verifiedRole: 'doctor',
+      allowedCategories: ['doctors', 'common'],
+      chatEndpoint: cfg.chatEndpoint,
+      apiKey: cfg.apiKey,
+    });
+    assert.equal(
+      validOutcome.ok,
+      true,
+      `Expected live Railway authenticated chat success, got: ${validOutcome.errorMessage}`
+    );
+    assert.equal(validOutcome.httpStatus, 200);
+    assert.equal(validOutcome.upstreamStatus, 200);
+    assert.ok(typeof validOutcome.answer === 'string' && validOutcome.answer.trim().length > 20);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+
+
 
 
