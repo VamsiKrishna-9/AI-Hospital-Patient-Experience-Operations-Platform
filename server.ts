@@ -10,6 +10,7 @@ import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import multer from 'multer';
+import { GoogleGenAI } from '@google/genai';
 import {
   RAG_STORAGE_BUCKET,
   MAX_RAG_FILE_SIZE_BYTES,
@@ -75,6 +76,16 @@ import {
   validateAppointmentTimeSlot,
   validateHospitalBranch,
 } from './src/server/bookingValidation';
+import {
+  createSupabaseVoiceBookingRepository,
+  getPatientVoiceNotifications,
+} from './src/server/voiceBookingEngine';
+import {
+  createVoiceBookingSession,
+  getOwnedVoiceBookingSession,
+  deleteOwnedVoiceBookingSession,
+  runVoiceBookingTurn,
+} from './src/server/voiceBookingGraph';
 
 // Load local .env only for variables that are missing or empty in the host environment.
 // Never overwrite non-empty server/hosting secrets (e.g., AI Studio / Cloud Run env vars).
@@ -3374,7 +3385,7 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
         labReports,
         prescriptions,
         feedbackList,
-        notifications: [],
+        notifications: getPatientVoiceNotifications(patientId),
         backendStatus: {
           connected: true,
           engine: 'Supabase PostgreSQL',
@@ -4216,6 +4227,174 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
     });
   }
 });
+
+// ============================================================================
+// 14B. AUTONOMOUS VOICE + TEXT APPOINTMENT BOOKING AGENT API (LANGGRAPH)
+//      Strictly scoped to verified Patient identity via authenticateToken + requirePatientRole
+// ============================================================================
+app.post(
+  '/api/voice-booking/session',
+  authenticateToken,
+  requirePatientRole,
+  async (req: Request, res: Response) => {
+    const patientId = (req as any).authenticatedPatientId as string;
+    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 16) : 'en-US';
+
+    const { session, greeting } = createVoiceBookingSession({
+      patientId,
+      userId,
+      language,
+    });
+
+    return res.status(201).json({
+      success: true,
+      session,
+      greeting,
+      hospitalTimezone: (() => {
+        try {
+          return getHospitalTimezone();
+        } catch {
+          return 'America/Los_Angeles';
+        }
+      })(),
+    });
+  }
+);
+
+app.get(
+  '/api/voice-booking/session/:sessionId',
+  authenticateToken,
+  requirePatientRole,
+  async (req: Request, res: Response) => {
+    const patientId = (req as any).authenticatedPatientId as string;
+    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
+    const sessionId = String(req.params.sessionId || '').trim();
+
+    const lookup = getOwnedVoiceBookingSession(sessionId, { patientId, userId });
+    if (lookup.status === 'ok') {
+      return res.json({ success: true, session: lookup.session });
+    }
+    if (lookup.status === 'forbidden') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: This voice booking session belongs to another patient.',
+      });
+    }
+    return res.status(404).json({ success: false, message: 'Voice booking session not found.' });
+  }
+);
+
+app.delete(
+  '/api/voice-booking/session/:sessionId',
+  authenticateToken,
+  requirePatientRole,
+  async (req: Request, res: Response) => {
+    const patientId = (req as any).authenticatedPatientId as string;
+    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
+    const sessionId = String(req.params.sessionId || '').trim();
+
+    const result = deleteOwnedVoiceBookingSession(sessionId, { patientId, userId });
+    if (result.status === 'not_found') {
+      return res.status(404).json({ success: false, message: 'Voice booking session not found.' });
+    }
+    if (result.status === 'forbidden') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: You can only close your own voice booking session.',
+      });
+    }
+
+    return res.json({ success: true, deletedSessionId: sessionId });
+  }
+);
+
+app.post(
+  '/api/voice-booking/turn',
+  authenticateToken,
+  requirePatientRole,
+  async (req: Request, res: Response) => {
+    const patientId = (req as any).authenticatedPatientId as string;
+    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
+
+    const rawSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    const utterance =
+      typeof req.body?.utterance === 'string'
+        ? req.body.utterance
+        : typeof req.body?.message === 'string'
+        ? req.body.message
+        : '';
+    const inputMode: 'voice' | 'text' = req.body?.inputMode === 'text' ? 'text' : 'voice';
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 16) : 'en-US';
+
+    if (!utterance.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please speak or type your appointment request.',
+      });
+    }
+
+    const client = isDatabaseConnected ? getSupabaseAdmin() : null;
+    if (!client) {
+      return res.status(503).json({
+        success: false,
+        message: 'Hospital appointment database is currently unavailable. Please try again shortly.',
+      });
+    }
+
+    // Auto-create an owned session if client omitted sessionId (never trusts client patientId)
+    let sessionId = rawSessionId;
+    if (!sessionId) {
+      const created = createVoiceBookingSession({ patientId, userId, language });
+      sessionId = created.session.sessionId;
+    }
+
+    try {
+      const repository = createSupabaseVoiceBookingRepository(client);
+      const outcome = await runVoiceBookingTurn({
+        sessionId,
+        patientId,
+        userId,
+        utterance,
+        inputMode,
+        language,
+        options: {
+          repository,
+        },
+      });
+
+      if (outcome.status === 'ok') {
+        return res.json(outcome.response);
+      }
+      if (outcome.status === 'invalid') {
+        return res.status(400).json({ success: false, message: outcome.message });
+      }
+      if (outcome.status === 'forbidden') {
+        return res.status(403).json({ success: false, message: outcome.message });
+      }
+      return res.status(404).json({ success: false, message: outcome.message });
+    } catch (err: any) {
+      console.error('[Voice Booking Agent] Turn processing error:', sanitizeError(err));
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to process your booking request right now. Please try again.',
+      });
+    }
+  }
+);
+
+app.get(
+  '/api/voice-booking/notifications',
+  authenticateToken,
+  requirePatientRole,
+  async (req: Request, res: Response) => {
+    const patientId = (req as any).authenticatedPatientId as string;
+    return res.json({
+      success: true,
+      notifications: getPatientVoiceNotifications(patientId),
+    });
+  }
+);
 
 // 15. Cancel Appointment
 app.post('/api/booking/cancel', authenticateToken, requirePatientRole, async (req: Request, res: Response) => {
@@ -7535,6 +7714,7 @@ export async function invokeRailwayRagChat(params: {
   httpStatus: number;
   upstreamStatus?: number;
   authFailed?: boolean;
+  serviceUnavailable?: boolean;
   answer?: string;
   sessionId?: string;
   sources?: any[];
@@ -7683,12 +7863,33 @@ export async function invokeRailwayRagChat(params: {
           ? rawBody.trim()
           : `Assistant backend returned HTTP ${upstreamRes.status}.`;
 
+      const isRailwayAppNotFound =
+        upstreamRes.status === 404 &&
+        (upstreamRes.headers.get('x-railway-fallback') === 'true' ||
+          /application not found/i.test(upstreamDetail));
+
+      if (isRailwayAppNotFound) {
+        console.log(
+          `[MediAI Assistant Proxy] Upstream Railway deployment returned HTTP 404 (${upstreamDetail}); checking server-side Gemini RAG fallback.`
+        );
+        return {
+          ok: false,
+          httpStatus: 503,
+          upstreamStatus: 404,
+          serviceUnavailable: true,
+          errorMessage:
+            'The MediAI Railway RAG service is currently offline (Application not found). Please verify your Railway deployment or RAG_API_BASE_URL.',
+        };
+      }
+
+      const isServiceDown = upstreamRes.status >= 500;
       console.warn(`[MediAI Assistant Proxy] Upstream error details (HTTP ${upstreamRes.status}):`, upstreamDetail);
 
       return {
         ok: false,
-        httpStatus: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+        httpStatus: isServiceDown ? 502 : upstreamRes.status,
         upstreamStatus: upstreamRes.status,
+        serviceUnavailable: isServiceDown,
         errorMessage: upstreamDetail,
       };
     }
@@ -7726,20 +7927,128 @@ export async function invokeRailwayRagChat(params: {
       return {
         ok: false,
         httpStatus: 504,
+        serviceUnavailable: true,
         errorMessage:
           'The MediAI Assistant service took too long to respond. Please try your question again.',
       };
     }
 
-    console.error('[MediAI Assistant Proxy] Railway RAG connectivity error:', err?.message || err);
+    console.warn('[MediAI Assistant Proxy] Railway RAG connectivity notice:', err?.message || err);
     return {
       ok: false,
       httpStatus: 502,
+      serviceUnavailable: true,
       errorMessage:
         'Unable to connect to the MediAI Assistant service right now. Please check your connection and try again.',
     };
   } finally {
     clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Server-side Gemini (gemini-4-hydrogen) Role-Based RAG Fallback:
+ * Invoked ONLY when Railway Advanced RAG is offline/unreachable (e.g. HTTP 404 Application not found or 5xx),
+ * NEVER on authentication failures (401/403). Strictly honors verified role & authorized Supabase chunks.
+ */
+async function invokeGeminiRoleBasedRagFallback(params: {
+  question: string;
+  sessionId: string;
+  verifiedRole: HospitalRole | null;
+  allowedCategories: RagCategory[];
+  authorizedChunks: RetrievedRagChunk[];
+}): Promise<{
+  ok: boolean;
+  answer?: string;
+  sessionId?: string;
+  sources?: any[];
+}> {
+  const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!geminiApiKey || geminiApiKey.length <= 10) {
+    return { ok: false };
+  }
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const roleLabel = params.verifiedRole || 'guest';
+    const contextExcerpts = params.authorizedChunks
+      .slice(0, 6)
+      .map(
+        (chunk, idx) =>
+          `[Source ${idx + 1}: ${chunk.title} (${chunk.file_name}) | Category: ${chunk.category}]\n${chunk.content}`
+      )
+      .join('\n\n');
+
+    const systemInstruction = [
+      'You are the MediAI Hospital Assistant.',
+      `Verified caller role: ${roleLabel}. Authorized knowledge categories: ${params.allowedCategories.join(', ')}.`,
+      'Strictly respect role-based access boundaries: never disclose or fabricate private patient records, staff internal procedures, doctor-only protocols, or administrative data outside the authorized categories.',
+      contextExcerpts
+        ? 'Ground your answer strictly in the Authorized Hospital Knowledge Excerpts provided below. Cite the document title when referencing a policy.'
+        : 'No specific internal hospital knowledge documents matched this query. Answer helpfully and concisely for general hospital portal guidance, appointments, or general health information appropriate for this role, and clearly note if a specific internal hospital policy document is needed.',
+      'Do not fabricate hospital phone numbers, exact fees, live counts, or clinical records.',
+    ].join('\n');
+
+    const prompt = contextExcerpts
+      ? `Authorized Hospital Knowledge Excerpts:\n${contextExcerpts}\n\nUser Question: ${params.question}`
+      : `User Question: ${params.question}`;
+
+    const candidateModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+    let answer = '';
+    let lastErr: any = null;
+
+    for (const modelName of candidateModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            systemInstruction,
+          },
+        });
+        const text = (response.text || '').trim();
+        if (text) {
+          answer = text;
+          break;
+        }
+      } catch (err: any) {
+        lastErr = err;
+      }
+    }
+
+    if (!answer) {
+      if (lastErr) {
+        console.warn('[MediAI Assistant Proxy] Gemini RAG fallback failed:', lastErr?.message || lastErr);
+      }
+      return { ok: false };
+    }
+
+    const fallbackSources = params.authorizedChunks.slice(0, 3).map((chunk) => ({
+      source: chunk.file_name,
+      title: chunk.title,
+      section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
+      category: chunk.category,
+      chunkId: chunk.chunk_id,
+      score: Number(chunk.similarity.toFixed(3)),
+    }));
+
+    return {
+      ok: true,
+      answer,
+      sessionId: params.sessionId,
+      sources: fallbackSources,
+    };
+  } catch (err: any) {
+    console.warn('[MediAI Assistant Proxy] Gemini RAG fallback failed:', err?.message || err);
+    return { ok: false };
   }
 }
 
@@ -8219,8 +8528,24 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
             score: Number(chunk.similarity.toFixed(3)),
           }));
 
+    let effectiveHybridAnswer = ragOutcome.ok ? ragOutcome.answer || null : null;
+    let hybridModeLabel = 'hybrid';
+    if (!ragOutcome.ok && !ragOutcome.authFailed && ragOutcome.serviceUnavailable) {
+      const geminiFallback = await invokeGeminiRoleBasedRagFallback({
+        question: intent.ragQuestion,
+        sessionId,
+        verifiedRole,
+        allowedCategories,
+        authorizedChunks,
+      });
+      if (geminiFallback.ok && geminiFallback.answer) {
+        effectiveHybridAnswer = geminiFallback.answer;
+        hybridModeLabel = 'hybrid_gemini_fallback';
+      }
+    }
+
     logSafeRagDiagnostics({
-      mode: 'hybrid',
+      mode: hybridModeLabel,
       verifiedRole,
       allowedCategories,
       categoriesSentToRailway,
@@ -8231,8 +8556,8 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
 
     const combinedReply = combineHybridResponses(
       liveBundle,
-      ragOutcome.ok ? ragOutcome.answer || null : null,
-      ragOutcome.ok
+      effectiveHybridAnswer,
+      effectiveHybridAnswer
         ? 'No additional hospital policy documents matched the knowledge portion of your question.'
         : 'Hospital knowledge base guidance is temporarily unavailable, while the live database statistics above reflect current verified records.'
     );
@@ -8292,28 +8617,51 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       apiKey,
     });
 
-  if (!ragOutcome.ok) {
+  let finalRagOutcome = ragOutcome;
+  let effectiveStaticMode = 'static_rag';
+
+  if (!finalRagOutcome.ok && !finalRagOutcome.authFailed && finalRagOutcome.serviceUnavailable) {
+    const geminiFallback = await invokeGeminiRoleBasedRagFallback({
+      question,
+      sessionId,
+      verifiedRole,
+      allowedCategories,
+      authorizedChunks,
+    });
+    if (geminiFallback.ok && geminiFallback.answer) {
+      finalRagOutcome = {
+        ok: true,
+        httpStatus: 200,
+        answer: geminiFallback.answer,
+        sessionId: geminiFallback.sessionId || sessionId,
+        sources: geminiFallback.sources || [],
+      };
+      effectiveStaticMode = 'static_rag_gemini_fallback';
+    }
+  }
+
+  if (!finalRagOutcome.ok) {
     logSafeRagDiagnostics({
-      mode: ragOutcome.authFailed ? 'static_rag_auth_error' : 'static_rag_error',
+      mode: finalRagOutcome.authFailed ? 'static_rag_auth_error' : 'static_rag_error',
       verifiedRole,
       allowedCategories,
       categoriesSentToRailway,
       focusedCategoriesUsed,
       authorizedChunks,
     });
-    return res.status(ragOutcome.httpStatus).json({
+    return res.status(finalRagOutcome.httpStatus).json({
       success: false,
       message:
-        ragOutcome.errorMessage ||
+        finalRagOutcome.errorMessage ||
         'Unable to complete your request with the MediAI Assistant backend. Please try again.',
-      ...(ragOutcome.isConfigured === false ? { isConfigured: false } : {}),
+      ...(finalRagOutcome.isConfigured === false ? { isConfigured: false } : {}),
     });
   }
 
   // Only surface sources belonging to authorized categories
   const allowedSet = new Set<string>(allowedCategories);
-  const railwaySources = Array.isArray(ragOutcome.sources)
-    ? ragOutcome.sources.filter(
+  const railwaySources = Array.isArray(finalRagOutcome.sources)
+    ? finalRagOutcome.sources.filter(
         (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
       )
     : [];
@@ -8337,7 +8685,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
         }));
 
   logSafeRagDiagnostics({
-    mode: 'static_rag',
+    mode: effectiveStaticMode,
     verifiedRole,
     allowedCategories,
     categoriesSentToRailway,
@@ -8347,15 +8695,15 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   });
 
   const convMeta = await persistTurnIfOwned({
-    assistantContent: ragOutcome.answer || '',
+    assistantContent: finalRagOutcome.answer || '',
     sources: mappedRoleSources,
     queryMode: 'static_rag',
   });
 
   return res.json({
     success: true,
-    reply: ragOutcome.answer,
-    sessionId: activeConversation ? activeConversation.session_id : ragOutcome.sessionId || sessionId,
+    reply: finalRagOutcome.answer,
+    sessionId: activeConversation ? activeConversation.session_id : finalRagOutcome.sessionId || sessionId,
     ...convMeta,
     timestamp,
     ...(mappedRoleSources.length > 0 ? { sources: mappedRoleSources } : {}),

@@ -12,7 +12,7 @@
  * - Server-side text extraction (pdf-parse v2 for PDF, mammoth for DOCX).
  * - Overlapping semantic text chunking.
  * - Real embedding generation (existing Railway RAG embedding endpoint if available,
- *   or server-side Gemini text-embedding-004 when GEMINI_API_KEY is configured).
+ *   or server-side Gemini gemini-embedding-2 when GEMINI_API_KEY is configured).
  * - Persistence in Supabase PostgreSQL (public.rag_documents + public.rag_document_chunks).
  * - Strict category-filtered retrieval (match_rag_documents pgvector RPC +
  *   search_rag_documents_by_role FTS RPC) ensuring unauthorized categories never
@@ -566,18 +566,33 @@ export async function generateRealEmbeddings(
     };
   }
 
-  // Only attempt Gemini fallback if Railway explicitly returned 404 (endpoint absent) AND GEMINI_API_KEY is set
+  // Attempt server-side Gemini embedding fallback when Railway /api/rag/embed is absent (404) or offline (5xx/network),
+  // never on authentication errors (401/403) so misconfigured secrets remain visible.
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
-  if (railwayFailure?.statusCode === 404 && geminiApiKey && geminiApiKey.length > 10) {
+  const isRailwayUnavailable =
+    railwayFailure?.statusCode === 404 ||
+    railwayFailure?.statusCode === undefined ||
+    railwayFailure.statusCode >= 500;
+  if (isRailwayUnavailable && geminiApiKey && geminiApiKey.length > 10) {
     try {
-      const ai = new GoogleGenAI({ apiKey: geminiApiKey });
+      const ai = new GoogleGenAI({
+        apiKey: geminiApiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
       const embeddings: number[][] = [];
-      const modelName = 'text-embedding-004';
+      const modelName = 'gemini-embedding-2';
 
       for (const text of cleanedTexts) {
         const response = await ai.models.embedContent({
           model: modelName,
           contents: text,
+          config: {
+            outputDimensionality: 384,
+          },
         });
         const values = response?.embeddings?.[0]?.values;
         if (!Array.isArray(values) || values.length === 0) {

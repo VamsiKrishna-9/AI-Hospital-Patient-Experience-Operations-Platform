@@ -35,6 +35,7 @@ import {
   Briefcase,
   ThumbsUp,
   Loader2,
+  Mic,
 } from 'lucide-react';
 import {
   PatientDashboardData,
@@ -47,8 +48,10 @@ import {
 } from '../types/patient';
 import { patientService } from '../services/patientService';
 import { authService } from '../services/authService';
+import { getSupabaseBrowserClient } from '../services/supabaseClient';
 import { HospitalRole, AuthUser } from '../types/auth';
 import { AppointmentBookingWizard } from './AppointmentBookingWizard';
+import { VoiceAppointmentAgent } from './VoiceAppointmentAgent';
 import { PatientAiAssistant, PatientAiAssistantLauncher } from './chatbots/PatientAiAssistant';
 import { AiHospitalAssistantLogo } from './AiHospitalAssistantLogo';
 import { aiChatService } from '../services/aiChatService';
@@ -92,8 +95,10 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
     setTimeout(() => setSuccessToast(null), 5000);
   };
 
-  // Booking Wizard modal
+  // Booking Wizard modal & Autonomous Voice Booking Agent modal
   const [isBookingOpen, setIsBookingOpen] = useState(false);
+  const [isVoiceBookingOpen, setIsVoiceBookingOpen] = useState(false);
+  const [latestVoiceBooking, setLatestVoiceBooking] = useState<AppointmentRecord | null>(null);
 
   // Notifications dropdown
   const [isNotifOpen, setIsNotifOpen] = useState(false);
@@ -156,13 +161,31 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
   };
 
 
+  const mergeNotificationsDeduplicated = (
+    incoming: NotificationItem[],
+    existing: NotificationItem[]
+  ): NotificationItem[] => {
+    const byId = new Map<string, NotificationItem>();
+    for (const item of incoming) {
+      if (item && item.id) byId.set(item.id, item);
+    }
+    for (const item of existing) {
+      if (item && item.id && !byId.has(item.id)) {
+        byId.set(item.id, item);
+      }
+    }
+    return Array.from(byId.values());
+  };
+
   const fetchDashboard = async () => {
     setIsLoading(true);
     setError(null);
     const res = await patientService.getDashboardData();
     if (res.success && res.data) {
       setDashboardData(res.data);
-      setNotifications(res.data.notifications || []);
+      setNotifications((prev) =>
+        mergeNotificationsDeduplicated(res.data?.notifications || [], prev)
+      );
       if (res.data.completedEncounters.length > 0 && !feedbackDoctorId) {
         setFeedbackDoctorId(res.data.completedEncounters[0].doctor_id);
       }
@@ -176,10 +199,69 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
     fetchDashboard();
   }, []);
 
+  // Optional Supabase Realtime listener for live appointment updates (fallback is direct fetchDashboard)
+  useEffect(() => {
+    const activePatientId = dashboardData?.patient?.patient_id || user?.patient_id;
+    if (!activePatientId) return;
+
+    let activeChannel: any = null;
+    let cancelled = false;
+
+    getSupabaseBrowserClient().then((sb) => {
+      if (!sb || cancelled) return;
+      try {
+        activeChannel = sb
+          .channel(`patient-appointments-${activePatientId}`)
+          .on(
+            'postgres_changes',
+            {
+              event: '*',
+              schema: 'public',
+              table: 'silver_appointments',
+              filter: `patient_id=eq.${activePatientId}`,
+            },
+            () => {
+              fetchDashboard();
+            }
+          )
+          .subscribe();
+      } catch {
+        // Non-fatal: direct post-booking refresh remains active
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (activeChannel) {
+        getSupabaseBrowserClient().then((sb) => {
+          if (sb && activeChannel) {
+            sb.removeChannel(activeChannel).catch?.(() => {});
+          }
+        });
+      }
+    };
+  }, [dashboardData?.patient?.patient_id, user?.patient_id]);
+
   const handleBookingSuccess = (newApt: AppointmentRecord) => {
     setSuccessToast(`Appointment with ${newApt.doctor_name} on ${newApt.appointment_date} confirmed!`);
     fetchDashboard();
     setTimeout(() => setSuccessToast(null), 6000);
+  };
+
+  const handleVoiceBookingSuccess = (
+    newApt: AppointmentRecord,
+    notification?: NotificationItem | null
+  ) => {
+    setLatestVoiceBooking(newApt);
+    setActiveTab('appointments');
+    if (notification && notification.id) {
+      setNotifications((prev) => mergeNotificationsDeduplicated([notification], prev));
+    }
+    setSuccessToast(
+      `Voice Booking Confirmed (${newApt.appointment_id}): ${newApt.doctor_name} on ${newApt.appointment_date} at ${newApt.appointment_time}.`
+    );
+    fetchDashboard();
+    setTimeout(() => setSuccessToast(null), 8000);
   };
 
   const handleCancelAppointment = async (appointmentId: string) => {
@@ -354,22 +436,8 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
               <span>Role: Patient</span>
             </div>
 
-            {/* AI Assistant Quick Navigation or Restore Pill */}
-            {chatbotEnabled ? (
-              <button
-                type="button"
-                onClick={() => setActiveTab('ai-assistant')}
-                title="Medi AI Assistant"
-                className={`hidden md:inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer ${
-                  activeTab === 'ai-assistant'
-                    ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
-                    : 'bg-white text-teal-800 hover:bg-teal-50 border-teal-200 hover:border-teal-300'
-                }`}
-              >
-                <AiHospitalAssistantLogo size={16} showText={false} />
-                <span>Medi AI Assistant</span>
-              </button>
-            ) : (
+            {/* Restore AI Assistant Pill (shown only if previously disabled) */}
+            {!chatbotEnabled && (
               <button
                 type="button"
                 onClick={handleRestoreChatbot}
@@ -487,6 +555,15 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                   >
                     <MessageSquare size={16} />
                     <span>Share Experience</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsVoiceBookingOpen(true)}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-2xl bg-[#ECFDF5] text-[#047857] hover:bg-white font-extrabold text-sm border border-white/60 shadow-lg shadow-black/15 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <Mic size={17} className="text-[#059669]" />
+                    <span>Book by Voice AI</span>
                   </button>
 
                   <button
@@ -647,15 +724,92 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                       Authoritative schedule synchronized with clinical hospital records.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsBookingOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white text-[#047857] border border-[#DCE5EC] hover:bg-[#ECFDF5] hover:border-emerald-300 text-xs font-bold transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#059669]"
-                  >
-                    <Plus size={14} className="text-[#059669]" />
-                    <span>Book New Visit</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsVoiceBookingOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#ECFDF5] text-[#047857] border border-emerald-200 hover:bg-emerald-100 text-xs font-bold transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#059669]"
+                    >
+                      <Mic size={14} className="text-[#059669]" />
+                      <span>Voice AI Booking</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsBookingOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white text-[#047857] border border-[#DCE5EC] hover:bg-[#ECFDF5] hover:border-emerald-300 text-xs font-bold transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#059669]"
+                    >
+                      <Plus size={14} className="text-[#059669]" />
+                      <span>Book New Visit</span>
+                    </button>
+                  </div>
                 </div>
+
+                {/* Recent Voice Booking Confirmation Card */}
+                {latestVoiceBooking && (
+                  <div className="p-5 rounded-2xl bg-[#ECFDF5] border border-emerald-300 shadow-sm space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <CheckCircle2 size={20} className="text-[#059669] shrink-0" />
+                        <div>
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-[#047857]">
+                            Confirmed via MediAI Voice Agent
+                          </span>
+                          <h3 className="text-sm sm:text-base font-bold text-[#172B4D]">
+                            {latestVoiceBooking.doctor_name}
+                          </h3>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLatestVoiceBooking(null)}
+                        aria-label="Dismiss confirmation card"
+                        className="p-1.5 rounded-lg text-[#047857] hover:bg-emerald-100 transition-colors cursor-pointer"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-2 border-t border-emerald-200 text-xs">
+                      <div>
+                        <span className="block text-[10px] uppercase font-semibold text-[#526581]">
+                          Appointment ID
+                        </span>
+                        <strong className="font-mono text-[#047857] tabular-nums">
+                          {latestVoiceBooking.appointment_id}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] uppercase font-semibold text-[#526581]">
+                          Department
+                        </span>
+                        <strong className="text-[#172B4D]">
+                          {latestVoiceBooking.department_name || latestVoiceBooking.specialty}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] uppercase font-semibold text-[#526581]">
+                          Date
+                        </span>
+                        <strong className="text-[#172B4D] tabular-nums">
+                          {latestVoiceBooking.appointment_date}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] uppercase font-semibold text-[#526581]">
+                          Time
+                        </span>
+                        <strong className="text-[#172B4D] tabular-nums">
+                          {latestVoiceBooking.appointment_time}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] uppercase font-semibold text-[#526581]">
+                          Status
+                        </span>
+                        <strong className="text-[#047857]">{latestVoiceBooking.status}</strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {dashboardData.upcomingAppointments.length === 0 ? (
                   <div className="p-8 rounded-3xl bg-white border border-[#DCE5EC] shadow-sm text-center space-y-3">
@@ -1179,6 +1333,20 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
           isOpen={isBookingOpen}
           onClose={() => setIsBookingOpen(false)}
           onSuccess={handleBookingSuccess}
+        />
+      )}
+
+      {/* Autonomous Voice + Text Appointment Booking Agent Modal */}
+      {isVoiceBookingOpen && (
+        <VoiceAppointmentAgent
+          isOpen={isVoiceBookingOpen}
+          onClose={() => setIsVoiceBookingOpen(false)}
+          onBookingConfirmed={handleVoiceBookingSuccess}
+          patientName={
+            dashboardData?.patient?.name ||
+            `${dashboardData?.patient?.first_name || ''} ${dashboardData?.patient?.last_name || ''}`.trim() ||
+            user?.name
+          }
         />
       )}
 
