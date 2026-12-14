@@ -225,30 +225,30 @@ test('Anti-Spoofing: POST /api/ai/chat ignores client-supplied role and allowed_
 
 test('Railway Embedding URL Normalization: Handles trailing slashes and /api/rag/* suffixes', () => {
   assert.equal(
-    resolveRailwayEmbedEndpoint('https://advancerag-production.up.railway.app'),
-    'https://advancerag-production.up.railway.app/api/rag/embed'
+    resolveRailwayEmbedEndpoint('https://mediai-advanced-rag.onrender.com'),
+    'https://mediai-advanced-rag.onrender.com/api/rag/embed'
   );
   assert.equal(
-    resolveRailwayEmbedEndpoint('https://advancerag-production.up.railway.app/'),
-    'https://advancerag-production.up.railway.app/api/rag/embed'
+    resolveRailwayEmbedEndpoint('https://mediai-advanced-rag.onrender.com/'),
+    'https://mediai-advanced-rag.onrender.com/api/rag/embed'
   );
   assert.equal(
-    resolveRailwayEmbedEndpoint('https://advancerag-production.up.railway.app/api/rag/chat'),
-    'https://advancerag-production.up.railway.app/api/rag/embed'
+    resolveRailwayEmbedEndpoint('https://mediai-advanced-rag.onrender.com/api/rag/chat'),
+    'https://mediai-advanced-rag.onrender.com/api/rag/embed'
   );
   assert.equal(
-    resolveRailwayEmbedEndpoint('https://advancerag-production.up.railway.app/api/rag/embed'),
-    'https://advancerag-production.up.railway.app/api/rag/embed'
+    resolveRailwayEmbedEndpoint('https://mediai-advanced-rag.onrender.com/api/rag/embed'),
+    'https://mediai-advanced-rag.onrender.com/api/rag/embed'
   );
   assert.equal(
-    resolveRailwayEmbedEndpoint('https://advancerag-production.up.railway.app/api/rag'),
-    'https://advancerag-production.up.railway.app/api/rag/embed'
+    resolveRailwayEmbedEndpoint('https://mediai-advanced-rag.onrender.com/api/rag'),
+    'https://mediai-advanced-rag.onrender.com/api/rag/embed'
   );
 });
 
 test('Railway Embedding Service: Returns safe diagnostic error without leaking secrets when API key is missing or invalid', async () => {
   const missingKeyResult = await generateRealEmbeddings(['Patient guide chunk'], {
-    baseUrl: 'https://advancerag-production.up.railway.app',
+    baseUrl: 'https://mediai-advanced-rag.onrender.com',
     apiKey: '',
   });
   assert.equal(missingKeyResult.success, false);
@@ -257,7 +257,7 @@ test('Railway Embedding Service: Returns safe diagnostic error without leaking s
 
   const fakeSecret = 'super_invalid_secret_should_not_appear_in_error';
   const invalidKeyResult = await generateRealEmbeddings(['Patient guide chunk'], {
-    baseUrl: 'https://advancerag-production.up.railway.app',
+    baseUrl: 'https://mediai-advanced-rag.onrender.com',
     apiKey: fakeSecret,
   });
   assert.equal(invalidKeyResult.success, false);
@@ -270,7 +270,7 @@ test('Railway Embedding Service: Returns safe diagnostic error without leaking s
 
 test('Railway Embedding Service: Generates 384-dim embeddings via POST /api/rag/embed without requiring GEMINI_API_KEY', async () => {
   const baseUrl =
-    process.env.RAG_API_BASE_URL?.trim() || 'https://advancerag-production.up.railway.app';
+    process.env.RAG_API_BASE_URL?.trim() || 'https://mediai-advanced-rag.onrender.com';
   const apiKey = process.env.RAG_API_KEY?.trim() || process.env.RAILWAY_RAG_API_KEY?.trim() || '';
   assert.ok(apiKey.length > 0, 'RAG_API_KEY must be configured to verify live Railway embeddings');
 
@@ -649,12 +649,12 @@ test('Railway RAG Auth Config: Reads RAG_API_KEY, strips surrounding quotes/whit
     // 1. Exact RAG_API_KEY with accidental quotes & spaces
     process.env.RAG_API_KEY = '  "quoted_test_secret_value"  ';
     delete process.env.RAILWAY_RAG_API_KEY;
-    process.env.RAG_API_BASE_URL = 'https://advancerag-production.up.railway.app/api/rag/chat/';
+    process.env.RAG_API_BASE_URL = 'https://mediai-advanced-rag.onrender.com/api/rag/chat/';
     const cfg1 = getRailwayRagConfig();
     assert.equal(cfg1.hasApiKey, true);
     assert.equal(cfg1.apiKeySource, 'RAG_API_KEY');
     assert.equal(cfg1.apiKey, 'quoted_test_secret_value');
-    assert.equal(cfg1.chatEndpoint, 'https://advancerag-production.up.railway.app/api/rag/chat');
+    assert.equal(cfg1.chatEndpoint, 'https://mediai-advanced-rag.onrender.com/api/rag/chat');
     assert.equal(cfg1.endpointConfigured, true);
 
     // 2. Fallback to RAILWAY_RAG_API_KEY when RAG_API_KEY is empty

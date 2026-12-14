@@ -14,6 +14,10 @@ import { GoogleGenAI } from '@google/genai';
 import {
   RAG_STORAGE_BUCKET,
   MAX_RAG_FILE_SIZE_BYTES,
+  STRICT_RAG_UNSUPPORTED_MESSAGE,
+  STRICT_RAG_GROUNDED_SYSTEM_PROMPT,
+  getRagSimilarityThreshold,
+  validateRetrievedRagChunks,
   resolveAuthorizedRagCategories,
   normalizeRagCategory,
   listRagDocuments,
@@ -21,7 +25,7 @@ import {
   uploadAndProcessRagDocument,
   reprocessRagDocument,
   deleteRagDocument,
-  retrieveAuthorizedRagChunks,
+  retrieveAuthorizedRagChunksWithDiagnostics,
   isUnhelpfulRagAnswer,
   resolveFocusedRagCategoryFallbacks,
   type RagCategory,
@@ -7443,12 +7447,13 @@ app.post('/api/user/preferences', async (req: Request, res: Response) => {
 });
 
 // ============================================================================
-// 23. AI HOSPITAL ASSISTANT PROXY -> RAILWAY ADVANCED RAG FASTAPI BACKEND
+// 23. AI HOSPITAL ASSISTANT PROXY -> MEDIAI ADVANCED RAG FASTAPI BACKEND (RENDER)
 //     (Supabase PostgreSQL + pgvector retrieval -> Groq LLM generation)
 // ============================================================================
 
-const DEFAULT_RAILWAY_RAG_BASE_URL = 'https://advancerag-production.up.railway.app';
-const RAILWAY_RAG_TIMEOUT_MS = 45000;
+const DEFAULT_RAILWAY_RAG_BASE_URL = 'https://mediai-advanced-rag.onrender.com';
+const RAILWAY_RAG_TIMEOUT_MS = 65000; // Accommodates Render cold starts safely
+const RENDER_COLD_START_RETRY_DELAY_MS = 2500;
 const SAFE_RAG_SESSION_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function normalizeEnvValue(raw: string | undefined): string {
@@ -7484,7 +7489,10 @@ export function getRailwayRagConfig(): {
   let baseUrl = DEFAULT_RAILWAY_RAG_BASE_URL;
   try {
     const parsed = new URL(strippedUrl);
-    if (
+    const isRetiredRailwayHost = parsed.hostname.toLowerCase().endsWith('.up.railway.app');
+    if (isRetiredRailwayHost) {
+      baseUrl = DEFAULT_RAILWAY_RAG_BASE_URL;
+    } else if (
       parsed.protocol === 'https:' ||
       (parsed.protocol === 'http:' && process.env.NODE_ENV !== 'production')
     ) {
@@ -7751,218 +7759,288 @@ export async function invokeRailwayRagChat(params: {
   }
 
   console.log(
-    `[MediAI Assistant Proxy] Invoking Railway RAG | endpointConfigured=true | endpoint=${params.chatEndpoint} | apiKeyPassed=true | apiKeyLength=${params.apiKey.length}`
+    `[MediAI Assistant Proxy] Invoking Advanced RAG | endpointConfigured=true | endpoint=${params.chatEndpoint} | apiKeyPassed=true | apiKeyLength=${params.apiKey.length}`
   );
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), RAILWAY_RAG_TIMEOUT_MS);
+  // Single safe wake-up retry ONLY when the upstream edge gateway returns 502/503 during a Render cold start
+  // (before the FastAPI application processes the turn). Never retries timeouts, 4xx, or completed turns.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), RAILWAY_RAG_TIMEOUT_MS);
 
-  try {
-    const upstreamRes = await fetch(params.chatEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${params.apiKey}`,
-      },
-      body: JSON.stringify({
-        question: params.question,
-        session_id: params.sessionId,
-        role: params.verifiedRole || 'guest',
-        allowed_categories: params.allowedCategories,
-      }),
-      signal: controller.signal,
-    });
+    try {
+      const upstreamRes = await fetch(params.chatEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        body: JSON.stringify({
+          question: params.question,
+          session_id: params.sessionId,
+          role: params.verifiedRole || 'guest',
+          allowed_categories: params.allowedCategories,
+        }),
+        signal: controller.signal,
+      });
 
-    const contentType = upstreamRes.headers.get('content-type') || '';
-    const rawBody = await upstreamRes.text();
-    const isAuthFailure = upstreamRes.status === 401 || upstreamRes.status === 403;
+      const contentType = upstreamRes.headers.get('content-type') || '';
+      const rawBody = await upstreamRes.text();
+      const isAuthFailure = upstreamRes.status === 401 || upstreamRes.status === 403;
 
-    console.log(
-      `[MediAI Assistant Proxy] Upstream response | status=${upstreamRes.status} | contentType=${contentType || '(none)'} | bodyLength=${rawBody.length} | authStatus=${isAuthFailure ? 'rejected' : 'ok'}`
-    );
-
-    let payload: any = null;
-    if (contentType.includes('application/json') || rawBody.trim().startsWith('{') || rawBody.trim().startsWith('[')) {
-      try {
-        payload = rawBody ? JSON.parse(rawBody) : null;
-      } catch (parseErr: any) {
-        console.warn('[MediAI Assistant Proxy] JSON parse warning:', parseErr?.message);
-        payload = null;
-      }
-    } else if (rawBody.trim().startsWith('<')) {
-      console.warn(
-        `[MediAI Assistant Proxy] Upstream returned HTML (status ${upstreamRes.status}):`,
-        rawBody.slice(0, 200).replace(/[\r\n]+/g, ' ')
+      console.log(
+        `[MediAI Assistant Proxy] Upstream response | attempt=${attempt} | status=${upstreamRes.status} | contentType=${contentType || '(none)'} | bodyLength=${rawBody.length} | authStatus=${isAuthFailure ? 'rejected' : 'ok'}`
       );
-      return {
-        ok: false,
-        httpStatus: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
-        upstreamStatus: upstreamRes.status,
-        errorMessage: `Assistant service gateway returned an HTML error page (HTTP ${upstreamRes.status}). Please verify Railway service health.`,
-      };
-    }
 
-    if (!upstreamRes.ok) {
-      if (isAuthFailure) {
-        const sanitizedAuthDetail =
-          typeof payload?.detail === 'string'
-            ? payload.detail.slice(0, 160)
-            : typeof payload?.message === 'string'
-            ? payload.message.slice(0, 160)
-            : 'Unauthorized';
-        console.error(
-          `[MediAI Assistant Proxy][Auth] Upstream authentication rejected | status=${upstreamRes.status} | endpoint=${params.chatEndpoint} | detail=${sanitizedAuthDetail}`
+      // Safe single retry on transient Render cold-start gateway 502/503 (e.g., edge waking service up)
+      if ((upstreamRes.status === 502 || upstreamRes.status === 503) && attempt === 1) {
+        clearTimeout(timeoutId);
+        console.log(
+          `[MediAI Assistant Proxy] Upstream returned HTTP ${upstreamRes.status} (possible Render cold start); retrying once in ${RENDER_COLD_START_RETRY_DELAY_MS}ms.`
         );
+        await new Promise((resolve) => setTimeout(resolve, RENDER_COLD_START_RETRY_DELAY_MS));
+        continue;
+      }
+
+      let payload: any = null;
+      if (contentType.includes('application/json') || rawBody.trim().startsWith('{') || rawBody.trim().startsWith('[')) {
+        try {
+          payload = rawBody ? JSON.parse(rawBody) : null;
+        } catch (parseErr: any) {
+          console.warn('[MediAI Assistant Proxy] JSON parse warning:', parseErr?.message);
+          payload = null;
+        }
+      } else if (rawBody.trim().startsWith('<')) {
+        console.warn(
+          `[MediAI Assistant Proxy] Upstream returned HTML (status ${upstreamRes.status}):`,
+          rawBody.slice(0, 200).replace(/[\r\n]+/g, ' ')
+        );
+        return {
+          ok: false,
+          httpStatus: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+          upstreamStatus: upstreamRes.status,
+          serviceUnavailable: upstreamRes.status >= 500 || upstreamRes.status === 404,
+          errorMessage: `The MediAI Assistant service is waking up or temporarily unavailable (HTTP ${upstreamRes.status}). Please try again in a few seconds.`,
+        };
+      }
+
+      if (!upstreamRes.ok) {
+        if (isAuthFailure) {
+          const sanitizedAuthDetail =
+            typeof payload?.detail === 'string'
+              ? payload.detail.slice(0, 160)
+              : typeof payload?.message === 'string'
+              ? payload.message.slice(0, 160)
+              : 'Unauthorized';
+          console.error(
+            `[MediAI Assistant Proxy][Auth] Upstream authentication rejected | status=${upstreamRes.status} | endpoint=${params.chatEndpoint} | detail=${sanitizedAuthDetail}`
+          );
+          return {
+            ok: false,
+            httpStatus: 502,
+            upstreamStatus: upstreamRes.status,
+            authFailed: true,
+            errorMessage: `Unable to authenticate with the MediAI Assistant backend (upstream HTTP ${upstreamRes.status}). Please verify that RAG_API_KEY on the server matches the Advanced RAG authentication secret.`,
+            isConfigured: false,
+          };
+        }
+
+        if (upstreamRes.status === 429) {
+          return {
+            ok: false,
+            httpStatus: 429,
+            upstreamStatus: 429,
+            errorMessage:
+              'The MediAI Assistant service has reached its rate limit. Please wait a moment and try your question again.',
+          };
+        }
+
+        if (upstreamRes.status === 422) {
+          const validationDetail = Array.isArray(payload?.detail)
+            ? payload.detail
+                .map((d: any) => d?.msg)
+                .filter(Boolean)
+                .join('; ')
+            : typeof payload?.detail === 'string'
+            ? payload.detail
+            : 'Invalid request parameters.';
+
+          return {
+            ok: false,
+            httpStatus: 400,
+            upstreamStatus: 422,
+            errorMessage: `Request validation failed: ${validationDetail}`,
+          };
+        }
+
+        const upstreamDetail =
+          typeof payload?.detail === 'string'
+            ? payload.detail
+            : typeof payload?.message === 'string'
+            ? payload.message
+            : typeof payload?.error === 'string'
+            ? payload.error
+            : rawBody.trim().length > 0 && rawBody.trim().length < 300
+            ? rawBody.trim()
+            : `Assistant backend returned HTTP ${upstreamRes.status}.`;
+
+        const isGatewayNotFound =
+          upstreamRes.status === 404 &&
+          (upstreamRes.headers.get('x-railway-fallback') === 'true' ||
+            /application not found|not found/i.test(upstreamDetail));
+
+        if (isGatewayNotFound) {
+          console.log(
+            `[MediAI Assistant Proxy] Upstream RAG endpoint returned HTTP 404 (${upstreamDetail}); checking server-side Gemini RAG fallback.`
+          );
+          return {
+            ok: false,
+            httpStatus: 503,
+            upstreamStatus: 404,
+            serviceUnavailable: true,
+            errorMessage:
+              'The MediAI Advanced RAG service is currently unavailable (HTTP 404). Please verify RAG_API_BASE_URL and service health.',
+          };
+        }
+
+        const isServiceDown = upstreamRes.status >= 500;
+        if (isServiceDown) {
+          console.log(
+            `[MediAI Assistant Proxy] Upstream temporarily busy (status=${upstreamRes.status}); evaluating strict document-grounded fallback.`
+          );
+        } else {
+          console.warn(`[MediAI Assistant Proxy] Upstream notice (status=${upstreamRes.status}):`, upstreamDetail);
+        }
+
+        return {
+          ok: false,
+          httpStatus: isServiceDown ? 502 : upstreamRes.status,
+          upstreamStatus: upstreamRes.status,
+          serviceUnavailable: isServiceDown,
+          errorMessage: isServiceDown
+            ? 'The MediAI Assistant service is temporarily busy. Please try again in a moment.'
+            : upstreamDetail,
+        };
+      }
+
+      if (!payload || (typeof payload.answer !== 'string' && typeof payload.reply !== 'string')) {
+        console.warn('[MediAI Assistant Proxy] Invalid payload structure received:', rawBody.slice(0, 300));
         return {
           ok: false,
           httpStatus: 502,
           upstreamStatus: upstreamRes.status,
-          authFailed: true,
-          errorMessage: `Unable to authenticate with the MediAI Assistant backend (upstream HTTP ${upstreamRes.status}). Please verify that RAG_API_KEY on the server matches the Railway Advanced RAG authentication secret.`,
-          isConfigured: false,
+          errorMessage: 'Received an empty or invalid response format from the MediAI Assistant backend.',
         };
       }
 
-      if (upstreamRes.status === 429) {
+      const answerText = typeof payload.answer === 'string' ? payload.answer : payload.reply;
+      if (!answerText.trim()) {
         return {
           ok: false,
-          httpStatus: 429,
-          upstreamStatus: 429,
-          errorMessage:
-            'The MediAI Assistant service has reached its rate limit. Please wait a moment and try your question again.',
+          httpStatus: 502,
+          upstreamStatus: upstreamRes.status,
+          errorMessage: 'Received an empty answer from the MediAI Assistant backend.',
         };
       }
 
-      if (upstreamRes.status === 422) {
-        const validationDetail = Array.isArray(payload?.detail)
-          ? payload.detail
-              .map((d: any) => d?.msg)
-              .filter(Boolean)
-              .join('; ')
-          : typeof payload?.detail === 'string'
-          ? payload.detail
-          : 'Invalid request parameters.';
-
+      return {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: upstreamRes.status,
+        answer: answerText,
+        sessionId: typeof payload.session_id === 'string' ? payload.session_id : params.sessionId,
+        sources: Array.isArray(payload.sources) ? payload.sources : [],
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
         return {
           ok: false,
-          httpStatus: 400,
-          upstreamStatus: 422,
-          errorMessage: `Request validation failed: ${validationDetail}`,
-        };
-      }
-
-      const upstreamDetail =
-        typeof payload?.detail === 'string'
-          ? payload.detail
-          : typeof payload?.message === 'string'
-          ? payload.message
-          : typeof payload?.error === 'string'
-          ? payload.error
-          : rawBody.trim().length > 0 && rawBody.trim().length < 300
-          ? rawBody.trim()
-          : `Assistant backend returned HTTP ${upstreamRes.status}.`;
-
-      const isRailwayAppNotFound =
-        upstreamRes.status === 404 &&
-        (upstreamRes.headers.get('x-railway-fallback') === 'true' ||
-          /application not found/i.test(upstreamDetail));
-
-      if (isRailwayAppNotFound) {
-        console.log(
-          `[MediAI Assistant Proxy] Upstream Railway deployment returned HTTP 404 (${upstreamDetail}); checking server-side Gemini RAG fallback.`
-        );
-        return {
-          ok: false,
-          httpStatus: 503,
-          upstreamStatus: 404,
+          httpStatus: 504,
           serviceUnavailable: true,
           errorMessage:
-            'The MediAI Railway RAG service is currently offline (Application not found). Please verify your Railway deployment or RAG_API_BASE_URL.',
+            'The MediAI Assistant service took too long to respond (possible cold start). Please try your question again.',
         };
       }
 
-      const isServiceDown = upstreamRes.status >= 500;
-      console.warn(`[MediAI Assistant Proxy] Upstream error details (HTTP ${upstreamRes.status}):`, upstreamDetail);
-
-      return {
-        ok: false,
-        httpStatus: isServiceDown ? 502 : upstreamRes.status,
-        upstreamStatus: upstreamRes.status,
-        serviceUnavailable: isServiceDown,
-        errorMessage: upstreamDetail,
-      };
-    }
-
-    if (!payload || (typeof payload.answer !== 'string' && typeof payload.reply !== 'string')) {
-      console.warn('[MediAI Assistant Proxy] Invalid payload structure received:', rawBody.slice(0, 300));
+      console.warn('[MediAI Assistant Proxy] Advanced RAG connectivity notice:', err?.message || err);
       return {
         ok: false,
         httpStatus: 502,
-        upstreamStatus: upstreamRes.status,
-        errorMessage: 'Received an empty or invalid response format from the MediAI Assistant backend.',
-      };
-    }
-
-    const answerText = typeof payload.answer === 'string' ? payload.answer : payload.reply;
-    if (!answerText.trim()) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        upstreamStatus: upstreamRes.status,
-        errorMessage: 'Received an empty answer from the MediAI Assistant backend.',
-      };
-    }
-
-    return {
-      ok: true,
-      httpStatus: 200,
-      upstreamStatus: upstreamRes.status,
-      answer: answerText,
-      sessionId: typeof payload.session_id === 'string' ? payload.session_id : params.sessionId,
-      sources: Array.isArray(payload.sources) ? payload.sources : [],
-    };
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      return {
-        ok: false,
-        httpStatus: 504,
         serviceUnavailable: true,
         errorMessage:
-          'The MediAI Assistant service took too long to respond. Please try your question again.',
+          'Unable to connect to the MediAI Assistant service right now. Please check your connection and try again.',
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
-
-    console.warn('[MediAI Assistant Proxy] Railway RAG connectivity notice:', err?.message || err);
-    return {
-      ok: false,
-      httpStatus: 502,
-      serviceUnavailable: true,
-      errorMessage:
-        'Unable to connect to the MediAI Assistant service right now. Please check your connection and try again.',
-    };
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  return {
+    ok: false,
+    httpStatus: 503,
+    serviceUnavailable: true,
+    errorMessage: 'The MediAI Assistant service is temporarily unavailable. Please try again shortly.',
+  };
 }
 
 /**
- * Server-side Gemini (gemini-4-hydrogen) Role-Based RAG Fallback:
- * Invoked ONLY when Railway Advanced RAG is offline/unreachable (e.g. HTTP 404 Application not found or 5xx),
- * NEVER on authentication failures (401/403). Strictly honors verified role & authorized Supabase chunks.
+ * Builds the strict document-grounded system instruction for authorized MediAI RAG generation.
+ * Enforces zero general-knowledge fallback and transparent handling of conflicting documents.
  */
-async function invokeGeminiRoleBasedRagFallback(params: {
+export function buildStrictGroundedRagSystemPrompt(params: {
+  verifiedRole: HospitalRole | null;
+  allowedCategories: RagCategory[];
+  hasMultipleDocuments: boolean;
+}): string {
+  const roleLabel = params.verifiedRole || 'guest';
+  const lines = [
+    STRICT_RAG_GROUNDED_SYSTEM_PROMPT,
+    `Verified caller role: ${roleLabel}. Authorized knowledge categories: ${params.allowedCategories.join(', ')}.`,
+    'Strictly respect role-based access boundaries: never disclose, assume, or fabricate policies, private patient records, staff internal procedures, doctor-only protocols, or administrative data outside the supplied excerpts.',
+    'Cite the exact document title only when directly supported by the supplied excerpts. Never fabricate citations, policy numbers, fees, hours, live counts, or medical procedures.',
+  ];
+
+  if (params.hasMultipleDocuments) {
+    lines.push(
+      'Multiple authorized documents are supplied below. If two supplied documents contain conflicting statements, report both statements faithfully with their respective document titles and do not guess or invent a resolution.'
+    );
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Strictly Document-Grounded Server-side Gemini Fallback:
+ * Invoked ONLY when verified authorized Supabase chunks pass the calibrated similarity threshold
+ * AND the upstream Render RAG service is unavailable or returned an ungrounded deflection.
+ * NEVER executes on empty/weak retrieval (zero general-knowledge fallback) and NEVER executes
+ * on authentication failures (401/403).
+ */
+export async function invokeGeminiRoleBasedRagFallback(params: {
   question: string;
   sessionId: string;
   verifiedRole: HospitalRole | null;
   allowedCategories: RagCategory[];
   authorizedChunks: RetrievedRagChunk[];
+  similarityThreshold?: number;
 }): Promise<{
   ok: boolean;
   answer?: string;
   sessionId?: string;
   sources?: any[];
+  strictRejected?: boolean;
 }> {
+  // HARD STRICT RETRIEVAL GATE: Never invoke LLM generation without relevant authorized documents.
+  const validation = validateRetrievedRagChunks(
+    params.authorizedChunks,
+    params.allowedCategories,
+    params.similarityThreshold
+  );
+  if (!validation.hasRelevantContext || validation.relevantChunks.length === 0) {
+    return { ok: false, strictRejected: true };
+  }
+
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
   if (!geminiApiKey || geminiApiKey.length <= 10) {
     return { ok: false };
@@ -7978,28 +8056,39 @@ async function invokeGeminiRoleBasedRagFallback(params: {
       },
     });
 
-    const roleLabel = params.verifiedRole || 'guest';
-    const contextExcerpts = params.authorizedChunks
-      .slice(0, 6)
+    // Prioritize chunks matching focused question-relevant categories for multi-category roles (e.g., Admin)
+    let orderedRelevantChunks = validation.relevantChunks;
+    if (params.allowedCategories.length > 2) {
+      const focusedSets = resolveFocusedRagCategoryFallbacks(
+        params.question,
+        params.allowedCategories,
+        validation.relevantChunks
+      );
+      if (focusedSets.length > 0 && focusedSets[0].length > 0) {
+        const primaryFocusedSet = new Set<RagCategory>(focusedSets[0]);
+        orderedRelevantChunks = [
+          ...validation.relevantChunks.filter((c) => primaryFocusedSet.has(c.category)),
+          ...validation.relevantChunks.filter((c) => !primaryFocusedSet.has(c.category)),
+        ];
+      }
+    }
+
+    const maxContextChunks = params.allowedCategories.length > 2 ? 10 : 6;
+    const groundedChunks = orderedRelevantChunks.slice(0, maxContextChunks);
+    const contextExcerpts = groundedChunks
       .map(
         (chunk, idx) =>
-          `[Source ${idx + 1}: ${chunk.title} (${chunk.file_name}) | Category: ${chunk.category}]\n${chunk.content}`
+          `[Source ${idx + 1}: ${chunk.title} (${chunk.file_name}) | Category: ${chunk.category} | Similarity: ${Number(chunk.similarity).toFixed(3)}]\n${chunk.content}`
       )
       .join('\n\n');
 
-    const systemInstruction = [
-      'You are the MediAI Hospital Assistant.',
-      `Verified caller role: ${roleLabel}. Authorized knowledge categories: ${params.allowedCategories.join(', ')}.`,
-      'Strictly respect role-based access boundaries: never disclose or fabricate private patient records, staff internal procedures, doctor-only protocols, or administrative data outside the authorized categories.',
-      contextExcerpts
-        ? 'Ground your answer strictly in the Authorized Hospital Knowledge Excerpts provided below. Cite the document title when referencing a policy.'
-        : 'No specific internal hospital knowledge documents matched this query. Answer helpfully and concisely for general hospital portal guidance, appointments, or general health information appropriate for this role, and clearly note if a specific internal hospital policy document is needed.',
-      'Do not fabricate hospital phone numbers, exact fees, live counts, or clinical records.',
-    ].join('\n');
+    const systemInstruction = buildStrictGroundedRagSystemPrompt({
+      verifiedRole: params.verifiedRole,
+      allowedCategories: params.allowedCategories,
+      hasMultipleDocuments: validation.hasMultipleDocuments,
+    });
 
-    const prompt = contextExcerpts
-      ? `Authorized Hospital Knowledge Excerpts:\n${contextExcerpts}\n\nUser Question: ${params.question}`
-      : `User Question: ${params.question}`;
+    const prompt = `Authorized MediAI Knowledge-Base Context:\n${contextExcerpts}\n\nUser Question: ${params.question}`;
 
     const candidateModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
     let answer = '';
@@ -8012,6 +8101,7 @@ async function invokeGeminiRoleBasedRagFallback(params: {
           contents: prompt,
           config: {
             systemInstruction,
+            temperature: 0,
           },
         });
         const text = (response.text || '').trim();
@@ -8026,12 +8116,22 @@ async function invokeGeminiRoleBasedRagFallback(params: {
 
     if (!answer) {
       if (lastErr) {
-        console.warn('[MediAI Assistant Proxy] Gemini RAG fallback failed:', lastErr?.message || lastErr);
+        console.warn('[MediAI Assistant Proxy] Strict Gemini RAG fallback failed:', lastErr?.message || lastErr);
       }
       return { ok: false };
     }
 
-    const fallbackSources = params.authorizedChunks.slice(0, 3).map((chunk) => ({
+    if (isUnhelpfulRagAnswer(answer)) {
+      return {
+        ok: true,
+        answer: STRICT_RAG_UNSUPPORTED_MESSAGE,
+        sessionId: params.sessionId,
+        sources: [],
+        strictRejected: true,
+      };
+    }
+
+    const fallbackSources = groundedChunks.slice(0, 3).map((chunk) => ({
       source: chunk.file_name,
       title: chunk.title,
       section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
@@ -8047,7 +8147,7 @@ async function invokeGeminiRoleBasedRagFallback(params: {
       sources: fallbackSources,
     };
   } catch (err: any) {
-    console.warn('[MediAI Assistant Proxy] Gemini RAG fallback failed:', err?.message || err);
+    console.warn('[MediAI Assistant Proxy] Strict Gemini RAG fallback failed:', err?.message || err);
     return { ok: false };
   }
 }
@@ -8478,33 +8578,60 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  // 2. HYBRID MODE: combine authorized live Supabase queries + existing Railway RAG knowledge retrieval
+  // 2. HYBRID MODE: combine authorized live Supabase queries + strict document-grounded RAG retrieval
   if (intent.mode === 'hybrid') {
-    const [liveBundle, authorizedChunks] = await Promise.all([
+    const similarityThreshold = getRagSimilarityThreshold();
+    const [liveBundle, retrievalOutcome] = await Promise.all([
       executeLiveHospitalQueries(supabaseAdmin, intent.metrics, userContext),
-      retrieveAuthorizedRagChunks(
+      retrieveAuthorizedRagChunksWithDiagnostics(
         supabaseAdmin,
         intent.ragQuestion,
         allowedCategories,
         { baseUrl, apiKey },
-        allowedCategories.length > 2 ? 15 : 5
+        allowedCategories.length > 2 ? 15 : 5,
+        similarityThreshold
       ),
     ]);
 
-    const { outcome: ragOutcome, categoriesSentToRailway, focusedCategoriesUsed } =
-      await invokeRailwayRagWithMultiCategorySupport({
+    const retrievalValidation = validateRetrievedRagChunks(
+      retrievalOutcome.chunks,
+      allowedCategories,
+      similarityThreshold
+    );
+
+    const strictPreRejected =
+      !retrievalValidation.hasRelevantContext &&
+      retrievalOutcome.vectorSearchRan &&
+      retrievalOutcome.hasActiveDocuments;
+
+    let ragOutcome: Awaited<ReturnType<typeof invokeRailwayRagChat>> = {
+      ok: true,
+      httpStatus: 200,
+      answer: STRICT_RAG_UNSUPPORTED_MESSAGE,
+      sessionId,
+      sources: [],
+    };
+    let categoriesSentToRailway: RagCategory[] = [];
+    let focusedCategoriesUsed: RagCategory[] | null = null;
+
+    if (!strictPreRejected) {
+      const upstream = await invokeRailwayRagWithMultiCategorySupport({
         question: intent.ragQuestion,
         sessionId,
         verifiedRole,
         allowedCategories,
-        authorizedChunks,
+        authorizedChunks: retrievalValidation.relevantChunks,
         chatEndpoint,
         apiKey,
       });
+      ragOutcome = upstream.outcome;
+      categoriesSentToRailway = upstream.categoriesSentToRailway;
+      focusedCategoriesUsed = upstream.focusedCategoriesUsed;
+    }
 
     const allowedSet = new Set<string>(allowedCategories);
     const railwaySources =
-      ragOutcome.ok && Array.isArray(ragOutcome.sources)
+      !strictPreRejected && ragOutcome.ok && Array.isArray(ragOutcome.sources)
         ? ragOutcome.sources.filter(
             (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
           )
@@ -8512,35 +8639,49 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
 
     const prioritizedChunks = focusedCategoriesUsed
       ? [
-          ...authorizedChunks.filter((c) => focusedCategoriesUsed.includes(c.category)),
-          ...authorizedChunks.filter((c) => !focusedCategoriesUsed.includes(c.category)),
+          ...retrievalValidation.relevantChunks.filter((c) => focusedCategoriesUsed.includes(c.category)),
+          ...retrievalValidation.relevantChunks.filter((c) => !focusedCategoriesUsed.includes(c.category)),
         ]
-      : authorizedChunks;
+      : retrievalValidation.relevantChunks;
 
-    const mappedRagSources =
-      railwaySources.length > 0
+    let effectiveHybridAnswer: string | null =
+      !strictPreRejected && ragOutcome.ok && !isUnhelpfulRagAnswer(ragOutcome.answer)
+        ? ragOutcome.answer || null
+        : null;
+    let hybridModeLabel = strictPreRejected ? 'hybrid_strict_unsupported' : 'hybrid';
+    let hybridRagSources: any[] =
+      effectiveHybridAnswer && railwaySources.length > 0
         ? railwaySources
-        : prioritizedChunks.slice(0, 3).map((chunk) => ({
+        : effectiveHybridAnswer
+        ? prioritizedChunks.slice(0, 3).map((chunk) => ({
             source: chunk.file_name,
             title: chunk.title,
             section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
             chunkId: chunk.chunk_id,
             score: Number(chunk.similarity.toFixed(3)),
-          }));
+          }))
+        : [];
 
-    let effectiveHybridAnswer = ragOutcome.ok ? ragOutcome.answer || null : null;
-    let hybridModeLabel = 'hybrid';
-    if (!ragOutcome.ok && !ragOutcome.authFailed && ragOutcome.serviceUnavailable) {
+    // Only invoke strict document-grounded Gemini fallback when relevant chunks above threshold exist
+    if (
+      !strictPreRejected &&
+      !effectiveHybridAnswer &&
+      !ragOutcome.authFailed &&
+      retrievalValidation.hasRelevantContext &&
+      (ragOutcome.serviceUnavailable || (ragOutcome.ok && isUnhelpfulRagAnswer(ragOutcome.answer)))
+    ) {
       const geminiFallback = await invokeGeminiRoleBasedRagFallback({
         question: intent.ragQuestion,
         sessionId,
         verifiedRole,
         allowedCategories,
-        authorizedChunks,
+        authorizedChunks: retrievalValidation.relevantChunks,
+        similarityThreshold,
       });
-      if (geminiFallback.ok && geminiFallback.answer) {
+      if (geminiFallback.ok && geminiFallback.answer && !geminiFallback.strictRejected) {
         effectiveHybridAnswer = geminiFallback.answer;
-        hybridModeLabel = 'hybrid_gemini_fallback';
+        hybridRagSources = geminiFallback.sources || [];
+        hybridModeLabel = 'hybrid_strict_gemini_grounded';
       }
     }
 
@@ -8550,19 +8691,22 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       allowedCategories,
       categoriesSentToRailway,
       focusedCategoriesUsed,
-      authorizedChunks,
-      railwaySources,
+      authorizedChunks: retrievalValidation.relevantChunks,
+      railwaySources: hybridRagSources,
     });
 
     const combinedReply = combineHybridResponses(
       liveBundle,
       effectiveHybridAnswer,
-      effectiveHybridAnswer
-        ? 'No additional hospital policy documents matched the knowledge portion of your question.'
+      strictPreRejected ||
+        ragOutcome.ok ||
+        retrievalValidation.rejectedWeakCount > 0 ||
+        !ragOutcome.serviceUnavailable
+        ? STRICT_RAG_UNSUPPORTED_MESSAGE
         : 'Hospital knowledge base guidance is temporarily unavailable, while the live database statistics above reflect current verified records.'
     );
 
-    const mergedSources = [...liveBundle.sources, ...mappedRagSources];
+    const mergedSources = [...liveBundle.sources, ...hybridRagSources];
     const convMeta = await persistTurnIfOwned({
       assistantContent: combinedReply,
       sources: mergedSources,
@@ -8585,10 +8729,10 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  // 3. STATIC RAG MODE: preserve exact existing Railway Advanced RAG + role-filtered retrieval workflow
+  // 3. STATIC RAG MODE: strict document-grounded retrieval & generation (zero general-LLM fallback)
   if (!hasApiKey || !apiKey) {
     console.error(
-      `[MediAI Assistant Proxy][Auth] Missing RAG_API_KEY before Railway call | apiKeySource=${apiKeySource} | endpointConfigured=${endpointConfigured} | endpoint=${chatEndpoint}`
+      `[MediAI Assistant Proxy][Auth] Missing RAG_API_KEY before RAG API call | apiKeySource=${apiKeySource} | endpointConfigured=${endpointConfigured} | endpoint=${chatEndpoint}`
     );
     return res.status(502).json({
       success: false,
@@ -8598,13 +8742,58 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  const authorizedChunks = await retrieveAuthorizedRagChunks(
+  const similarityThreshold = getRagSimilarityThreshold();
+  const retrievalOutcome = await retrieveAuthorizedRagChunksWithDiagnostics(
     supabaseAdmin,
     question,
     allowedCategories,
     { baseUrl, apiKey },
-    allowedCategories.length > 2 ? 15 : 5
+    allowedCategories.length > 2 ? 15 : 5,
+    similarityThreshold
   );
+
+  const retrievalValidation = validateRetrievedRagChunks(
+    retrievalOutcome.chunks,
+    allowedCategories,
+    similarityThreshold
+  );
+
+  // Strict Pre-Validation Gate:
+  // If live 384-dim pgvector retrieval ran cleanly against active indexed MediAI documents for this
+  // role and ZERO chunks met the calibrated similarity threshold, strictly reject immediately without
+  // invoking an LLM or wasting upstream Render/Groq quota.
+  if (
+    !retrievalValidation.hasRelevantContext &&
+    retrievalOutcome.vectorSearchRan &&
+    retrievalOutcome.hasActiveDocuments
+  ) {
+    logSafeRagDiagnostics({
+      mode: 'static_rag_strict_unsupported',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway: [],
+      authorizedChunks: [],
+      railwaySources: [],
+    });
+
+    const convMeta = await persistTurnIfOwned({
+      assistantContent: STRICT_RAG_UNSUPPORTED_MESSAGE,
+      sources: [],
+      queryMode: 'static_rag',
+    });
+
+    return res.json({
+      success: true,
+      reply: STRICT_RAG_UNSUPPORTED_MESSAGE,
+      sessionId: activeConversation ? activeConversation.session_id : sessionId,
+      ...convMeta,
+      timestamp,
+      ...(verifiedRole ? { userRole: verifiedRole } : {}),
+      authorizedCategories: allowedCategories,
+      queryMode: 'static_rag',
+      isConfigured: true,
+    });
+  }
 
   const { outcome: ragOutcome, categoriesSentToRailway, focusedCategoriesUsed } =
     await invokeRailwayRagWithMultiCategorySupport({
@@ -8612,7 +8801,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       sessionId,
       verifiedRole,
       allowedCategories,
-      authorizedChunks,
+      authorizedChunks: retrievalValidation.relevantChunks,
       chatEndpoint,
       apiKey,
     });
@@ -8620,23 +8809,74 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   let finalRagOutcome = ragOutcome;
   let effectiveStaticMode = 'static_rag';
 
+  // Case A: Upstream Render RAG is unavailable (NOT auth error 401/403).
+  // Strictly grounded Gemini may ONLY run if verified authorized chunks passed the similarity threshold.
+  // Never invoke unrestricted general-LLM fallback when retrieval is empty or below threshold.
   if (!finalRagOutcome.ok && !finalRagOutcome.authFailed && finalRagOutcome.serviceUnavailable) {
-    const geminiFallback = await invokeGeminiRoleBasedRagFallback({
-      question,
-      sessionId,
-      verifiedRole,
-      allowedCategories,
-      authorizedChunks,
-    });
-    if (geminiFallback.ok && geminiFallback.answer) {
+    if (retrievalValidation.hasRelevantContext) {
+      const geminiFallback = await invokeGeminiRoleBasedRagFallback({
+        question,
+        sessionId,
+        verifiedRole,
+        allowedCategories,
+        authorizedChunks: retrievalValidation.relevantChunks,
+        similarityThreshold,
+      });
+      if (geminiFallback.ok && geminiFallback.answer) {
+        finalRagOutcome = {
+          ok: true,
+          httpStatus: 200,
+          answer: geminiFallback.answer,
+          sessionId: geminiFallback.sessionId || sessionId,
+          sources: geminiFallback.sources || [],
+        };
+        effectiveStaticMode = geminiFallback.strictRejected
+          ? 'static_rag_strict_unsupported'
+          : 'static_rag_strict_gemini_grounded';
+      }
+    }
+  }
+
+  // Case B: Upstream Render RAG returned HTTP 200, but its answer is an ungrounded refusal
+  // ("I don't know...") or general-LLM conversational deflection ("I'm not sure which hospital...").
+  if (finalRagOutcome.ok && isUnhelpfulRagAnswer(finalRagOutcome.answer)) {
+    if (retrievalValidation.hasRelevantContext) {
+      const geminiGrounded = await invokeGeminiRoleBasedRagFallback({
+        question,
+        sessionId,
+        verifiedRole,
+        allowedCategories,
+        authorizedChunks: retrievalValidation.relevantChunks,
+        similarityThreshold,
+      });
+      if (geminiGrounded.ok && geminiGrounded.answer && !geminiGrounded.strictRejected) {
+        finalRagOutcome = {
+          ok: true,
+          httpStatus: 200,
+          answer: geminiGrounded.answer,
+          sessionId: geminiGrounded.sessionId || sessionId,
+          sources: geminiGrounded.sources || [],
+        };
+        effectiveStaticMode = 'static_rag_strict_gemini_grounded';
+      } else {
+        finalRagOutcome = {
+          ok: true,
+          httpStatus: 200,
+          answer: STRICT_RAG_UNSUPPORTED_MESSAGE,
+          sessionId: finalRagOutcome.sessionId || sessionId,
+          sources: [],
+        };
+        effectiveStaticMode = 'static_rag_strict_unsupported';
+      }
+    } else {
       finalRagOutcome = {
         ok: true,
         httpStatus: 200,
-        answer: geminiFallback.answer,
-        sessionId: geminiFallback.sessionId || sessionId,
-        sources: geminiFallback.sources || [],
+        answer: STRICT_RAG_UNSUPPORTED_MESSAGE,
+        sessionId: finalRagOutcome.sessionId || sessionId,
+        sources: [],
       };
-      effectiveStaticMode = 'static_rag_gemini_fallback';
+      effectiveStaticMode = 'static_rag_strict_unsupported';
     }
   }
 
@@ -8647,7 +8887,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       allowedCategories,
       categoriesSentToRailway,
       focusedCategoriesUsed,
-      authorizedChunks,
+      authorizedChunks: retrievalValidation.relevantChunks,
     });
     return res.status(finalRagOutcome.httpStatus).json({
       success: false,
@@ -8658,31 +8898,35 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     });
   }
 
-  // Only surface sources belonging to authorized categories
+  const isStrictUnsupportedReply = effectiveStaticMode === 'static_rag_strict_unsupported';
+
+  // Only surface verified sources belonging to authorized categories; never fabricate citations on rejection
   const allowedSet = new Set<string>(allowedCategories);
-  const railwaySources = Array.isArray(finalRagOutcome.sources)
-    ? finalRagOutcome.sources.filter(
-        (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
-      )
-    : [];
+  const railwaySources =
+    !isStrictUnsupportedReply && Array.isArray(finalRagOutcome.sources)
+      ? finalRagOutcome.sources.filter(
+          (src: any) => !src?.category || allowedSet.has(String(src.category).toLowerCase())
+        )
+      : [];
 
   const prioritizedChunks = focusedCategoriesUsed
     ? [
-        ...authorizedChunks.filter((c) => focusedCategoriesUsed.includes(c.category)),
-        ...authorizedChunks.filter((c) => !focusedCategoriesUsed.includes(c.category)),
+        ...retrievalValidation.relevantChunks.filter((c) => focusedCategoriesUsed.includes(c.category)),
+        ...retrievalValidation.relevantChunks.filter((c) => !focusedCategoriesUsed.includes(c.category)),
       ]
-    : authorizedChunks;
+    : retrievalValidation.relevantChunks;
 
-  const mappedRoleSources =
-    railwaySources.length > 0
-      ? railwaySources
-      : prioritizedChunks.slice(0, 3).map((chunk) => ({
-          source: chunk.file_name,
-          title: chunk.title,
-          section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
-          chunkId: chunk.chunk_id,
-          score: Number(chunk.similarity.toFixed(3)),
-        }));
+  const mappedRoleSources = isStrictUnsupportedReply
+    ? []
+    : railwaySources.length > 0
+    ? railwaySources
+    : prioritizedChunks.slice(0, 3).map((chunk) => ({
+        source: chunk.file_name,
+        title: chunk.title,
+        section: `${chunk.category.charAt(0).toUpperCase()}${chunk.category.slice(1)} · Chunk ${chunk.chunk_index + 1}`,
+        chunkId: chunk.chunk_id,
+        score: Number(chunk.similarity.toFixed(3)),
+      }));
 
   logSafeRagDiagnostics({
     mode: effectiveStaticMode,
@@ -8690,7 +8934,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     allowedCategories,
     categoriesSentToRailway,
     focusedCategoriesUsed,
-    authorizedChunks,
+    authorizedChunks: retrievalValidation.relevantChunks,
     railwaySources,
   });
 

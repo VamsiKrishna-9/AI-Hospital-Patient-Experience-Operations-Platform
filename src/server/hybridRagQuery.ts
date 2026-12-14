@@ -6,6 +6,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { HospitalRole } from '../types/auth';
 import { getHospitalLocalDateTime, getHospitalTimezone } from './bookingValidation';
+import { isUnhelpfulRagAnswer } from './roleBasedRag';
 
 export type ChatQueryMode = 'live_db' | 'static_rag' | 'hybrid';
 
@@ -14,6 +15,7 @@ export type LiveMetricIntent =
   | 'registered_doctors'
   | 'available_doctors'
   | 'todays_appointments'
+  | 'my_appointments'
   | 'staff_assigned_to_doctors'
   | 'registered_staff';
 
@@ -113,15 +115,16 @@ const METRIC_LABELS: Record<LiveMetricIntent, string> = {
   registered_doctors: 'Registered doctor count',
   available_doctors: 'Live doctor availability',
   todays_appointments: "Today's scheduled appointments",
+  my_appointments: 'Your appointment status',
   staff_assigned_to_doctors: 'Staff members assigned to doctors',
   registered_staff: 'Registered hospital staff count',
 };
 
 /**
  * Classifies a user's chatbot question into:
- * - 'live_db': answered strictly from live Supabase Silver tables (never RAG documents for counts)
- * - 'static_rag': answered strictly by the existing Railway Advanced RAG workflow
- * - 'hybrid': combines authorized live Supabase database queries with Railway RAG knowledge
+ * - 'live_db': answered strictly from live Supabase Silver tables (never RAG documents for counts/status)
+ * - 'static_rag': answered strictly by the document-grounded MediAI RAG workflow
+ * - 'hybrid': combines authorized live Supabase database queries with document-grounded MediAI RAG knowledge
  */
 export function classifyChatIntent(rawQuestion: string): ChatIntentClassification {
   const question = (rawQuestion || '').trim();
@@ -132,6 +135,29 @@ export function classifyChatIntent(rawQuestion: string): ChatIntentClassificatio
   const lower = question.toLowerCase();
   const hasQuantSignal = QUANTITATIVE_SIGNAL_REGEX.test(lower);
   const metrics: LiveMetricIntent[] = [];
+
+  // 0. Personal appointment status / schedule lookup (live DB strictly scoped to verified caller)
+  const isProceduralBookingOrPolicyQuestion =
+    /\b(how\s+(?:do|can|to)\s+(?:i|a\s+patient|patients?)\s+(?:book|schedule|cancel|reschedule)|cancellation\s+policy|reschedul(?:e|ing)\s+policy|booking\s+(?:policy|process|steps|guide))\b/i.test(
+      lower
+    );
+
+  const asksMyAppointmentStatus =
+    !isProceduralBookingOrPolicyQuestion &&
+    (/\b(?:what\s+is|check|show|view|get|tell\s+me)\b[^?.!]{0,30}\bmy\s+(?:upcoming\s+|next\s+|current\s+|scheduled\s+)?appointments?(?:\s+status)?\b/i.test(
+      lower
+    ) ||
+      /\bmy\s+(?:upcoming\s+|next\s+|current\s+|scheduled\s+)?appointment(?:\s+status|\s+details|\s+schedule)\b/i.test(
+        lower
+      ) ||
+      /\b(?:do\s+i\s+have|what\s+are)\s+(?:any\s+)?my\s+(?:upcoming\s+|scheduled\s+)?appointments?\b/i.test(
+        lower
+      ) ||
+      /\bstatus\s+of\s+my\s+appointment\b/i.test(lower));
+
+  if (asksMyAppointmentStatus) {
+    metrics.push('my_appointments');
+  }
 
   if (hasQuantSignal) {
     // 1. Registered patients count
@@ -150,18 +176,20 @@ export function classifyChatIntent(rawQuestion: string): ChatIntentClassificatio
       metrics.push('registered_patients');
     }
 
-    // 2. Available doctors count
+    // 2. Available doctors count & live availability listing
     const asksAvailableDoctors =
-      /\b(how many|total|count|number of)\b(?:\s+(?:active|currently|total))?\s+(?:doctors?|physicians?)\b[^?.!]{0,30}\b(available|on duty|on call|free|practicing|working)\b/i.test(
+      /\b(how many|total|count|number of|which|who)\b(?:\s+(?:active|currently|total))?\s+(?:doctors?|physicians?)\b[^?.!]{0,30}\b(available|on duty|on call|free|practicing|working)\b/i.test(
         lower
       ) ||
-      /\b(how many|total|count|number of)\b(?:\s+(?:currently|active|total))?\s+available\s+(?:doctors?|physicians?)\b/i.test(
+      /\b(how many|total|count|number of|which)\b(?:\s+(?:currently|active|total))?\s+available\s+(?:doctors?|physicians?)\b/i.test(
         lower
       ) ||
       /\b(available|on[- ]duty)\s+(doctors?|physicians?)\s+(count|total|right now|today|currently)\b/i.test(
         lower
       ) ||
-      /\b(doctors?|physicians?)\s+available\s+(right now|now|today|currently)\b/i.test(lower);
+      /\b(doctors?|physicians?)\s+(?:are\s+)?available\s+(right now|now|today|currently)\b/i.test(
+        lower
+      );
     if (asksAvailableDoctors) {
       metrics.push('available_doctors');
     }
@@ -293,14 +321,14 @@ export function authorizeLiveMetric(
     if (metric === 'registered_staff') {
       return { allowed: true, scope: 'hospital' };
     }
-    if (metric === 'todays_appointments') {
+    if (metric === 'todays_appointments' || metric === 'my_appointments') {
       if (user.doctorId) {
         return { allowed: true, scope: 'self' };
       }
       return {
         allowed: false,
         reason:
-          'Your account does not have a linked doctor profile ID, so your personal appointment count cannot be verified and hospital-wide appointment totals are restricted to Administrators and clinical Staff.',
+          'Your account does not have a linked doctor profile ID, so your personal appointment schedule cannot be verified and hospital-wide appointment totals are restricted to Administrators and clinical Staff.',
       };
     }
     if (metric === 'staff_assigned_to_doctors') {
@@ -328,6 +356,13 @@ export function authorizeLiveMetric(
     ) {
       return { allowed: true, scope: 'hospital' };
     }
+    if (metric === 'my_appointments') {
+      return {
+        allowed: false,
+        reason:
+          'Personal appointment status lookup is scoped to signed-in Patient and Doctor accounts. Your Staff role can query today’s hospital-wide scheduled appointments.',
+      };
+    }
     return {
       allowed: false,
       reason:
@@ -336,14 +371,14 @@ export function authorizeLiveMetric(
   }
 
   // Patient role
-  if (metric === 'todays_appointments') {
+  if (metric === 'todays_appointments' || metric === 'my_appointments') {
     if (user.patientId) {
       return { allowed: true, scope: 'self' };
     }
     return {
       allowed: false,
       reason:
-        'Your account does not have a linked patient ID, so your scheduled appointments for today cannot be verified.',
+        'Your account does not have a linked patient ID, so your appointment records cannot be verified.',
     };
   }
 
@@ -672,6 +707,8 @@ async function queryRegisteredDoctorsCount(
 async function fetchActiveDoctorSchedules(client: SupabaseClient): Promise<{
   rows: Array<{
     doctor_id: string;
+    doctor_name?: string | null;
+    specialty?: string | null;
     availability?: string | null;
     availability_schedule?: string | null;
   }>;
@@ -679,12 +716,15 @@ async function fetchActiveDoctorSchedules(client: SupabaseClient): Promise<{
 }> {
   type DoctorScheduleRow = {
     doctor_id: string;
+    doctor_name?: string | null;
+    specialty?: string | null;
     availability?: string | null;
     availability_schedule?: string | null;
   };
 
-  // Primary canonical column is availability_schedule; also support aligned availability column if present
+  // Primary canonical columns with safe fallback if optional display columns are absent
   const selectCandidates = [
+    'doctor_id, doctor_name, specialty, availability, availability_schedule',
     'doctor_id, availability, availability_schedule',
     'doctor_id, availability_schedule',
     'doctor_id, availability',
@@ -758,6 +798,7 @@ async function queryAvailableDoctorsCount(
   let onCall24x7Count = 0;
   let validScheduleCount = 0;
   let unscheduledOrInvalidCount = 0;
+  const verifiedTodayDoctorSamples: string[] = [];
 
   for (const doc of schedulePageRes.rows) {
     const rawSchedule = doc.availability || doc.availability_schedule || '';
@@ -768,7 +809,14 @@ async function queryAvailableDoctorsCount(
     );
     if (evalResult.hasValidSchedule) {
       validScheduleCount += 1;
-      if (evalResult.availableToday) availableTodayCount += 1;
+      if (evalResult.availableToday) {
+        availableTodayCount += 1;
+        const cleanName = typeof doc.doctor_name === 'string' ? doc.doctor_name.trim() : '';
+        if (cleanName && verifiedTodayDoctorSamples.length < 5) {
+          const cleanSpec = typeof doc.specialty === 'string' ? doc.specialty.trim() : '';
+          verifiedTodayDoctorSamples.push(cleanSpec ? `${cleanName} (${cleanSpec})` : cleanName);
+        }
+      }
       if (evalResult.availableNow) availableNowCount += 1;
       if (evalResult.isOnCall24x7) onCall24x7Count += 1;
     } else {
@@ -782,6 +830,11 @@ async function queryAvailableDoctorsCount(
   const scheduleNote =
     unscheduledOrInvalidCount > 0
       ? ` (${unscheduledOrInvalidCount.toLocaleString()} active doctor${unscheduledOrInvalidCount === 1 ? '' : 's'} without a valid schedule excluded)`
+      : '';
+
+  const sampleDoctorsNote =
+    verifiedTodayDoctorSamples.length > 0
+      ? ` Verified doctors scheduled today include: ${verifiedTodayDoctorSamples.join(', ')}${availableTodayCount > verifiedTodayDoctorSamples.length ? `, and ${(availableTodayCount - verifiedTodayDoctorSamples.length).toLocaleString()} more` : ''}.`
       : '';
 
   return {
@@ -803,7 +856,7 @@ async function queryAvailableDoctorsCount(
       `**${availableNowCount.toLocaleString()}** doctors are available right now ` +
       `(including **${onCall24x7Count.toLocaleString()}** 24x7/Anytime on-call), and ` +
       `**${availableTodayCount.toLocaleString()}** active doctors have scheduled practice hours today ` +
-      `out of **${activeDoctors.toLocaleString()}** active / **${totalRegistered.toLocaleString()}** total registered doctors${scheduleNote}.`,
+      `out of **${activeDoctors.toLocaleString()}** active / **${totalRegistered.toLocaleString()}** total registered doctors${scheduleNote}.${sampleDoctorsNote}`,
   };
 }
 
@@ -878,6 +931,166 @@ async function queryTodaysAppointmentsCount(
       totalAppointmentsToday: totalToday,
     },
     summaryLine: `**Appointments Scheduled Today (${scopeLabel}, ${clock.dateStr}):** **${scheduledToday.toLocaleString()}** scheduled/confirmed appointment${scheduledToday === 1 ? '' : 's'}${extraNote}.`,
+  };
+}
+
+/**
+ * Retrieves the verified caller's own live appointment status from `public.silver_appointments`.
+ * Strictly scoped to authenticated patient_id or doctor_id (or hospital summary for Admin).
+ * Never fabricates missing/null fields — omits unpopulated optional fields and explicitly notes
+ * missing core details when absent in the database.
+ */
+async function queryMyAppointmentStatus(
+  client: SupabaseClient,
+  clock: ReturnType<typeof getHospitalClockSnapshot>,
+  scope: MetricAccessScope,
+  user: VerifiedChatUserContext
+): Promise<LiveMetricQueryOutcome> {
+  if (scope === 'hospital' && user.role === 'admin') {
+    const todayOutcome = await queryTodaysAppointmentsCount(client, clock, 'hospital', user);
+    return {
+      ...todayOutcome,
+      metric: 'my_appointments',
+    };
+  }
+
+  const filterCol =
+    user.role === 'doctor' && user.doctorId
+      ? 'doctor_id'
+      : user.role === 'patient' && user.patientId
+      ? 'patient_id'
+      : null;
+  const filterVal =
+    filterCol === 'doctor_id'
+      ? user.doctorId || null
+      : filterCol === 'patient_id'
+      ? user.patientId || null
+      : null;
+
+  if (!filterCol || !filterVal) {
+    return {
+      metric: 'my_appointments',
+      status: 'denied',
+      scope: 'self',
+      table: 'public.silver_appointments',
+      summaryLine:
+        'Your account does not have a linked patient or doctor profile ID, so your appointment status cannot be verified.',
+    };
+  }
+
+  type AppointmentStatusRow = {
+    appointment_id?: string | null;
+    appointment_date?: string | null;
+    appointment_time?: string | null;
+    status?: string | null;
+    doctor_id?: string | null;
+    patient_id?: string | null;
+    reason?: string | null;
+    branch_name?: string | null;
+  };
+
+  const selectCandidates = [
+    'appointment_id, appointment_date, appointment_time, status, doctor_id, patient_id, reason, branch_name',
+    'appointment_id, appointment_date, appointment_time, status, doctor_id, patient_id',
+  ] as const;
+
+  let rows: AppointmentStatusRow[] | null = null;
+  let lastError: string | null = null;
+
+  for (const selectCols of selectCandidates) {
+    const { data, error } = await client
+      .from('silver_appointments')
+      .select(selectCols)
+      .eq(filterCol, filterVal)
+      .range(0, 19);
+
+    if (!error) {
+      rows = Array.isArray(data) ? (data as unknown as AppointmentStatusRow[]) : [];
+      lastError = null;
+      break;
+    }
+
+    lastError = error.message || 'Unable to retrieve appointment status.';
+    if (!/does not exist|42703|Could not find/i.test(lastError)) {
+      break;
+    }
+  }
+
+  if (lastError || rows === null) {
+    return {
+      metric: 'my_appointments',
+      status: 'error',
+      scope: 'self',
+      table: 'public.silver_appointments',
+      errorMessage: lastError || 'Appointment status query failed.',
+      summaryLine:
+        'Unable to retrieve your live appointment status from the hospital database right now.',
+    };
+  }
+
+  const scopeLabel = user.role === 'doctor' ? 'Your Physician Schedule' : 'Your Patient Appointments';
+
+  if (rows.length === 0) {
+    return {
+      metric: 'my_appointments',
+      status: 'ok',
+      scope: 'self',
+      table: 'public.silver_appointments',
+      data: {
+        totalMatchingAppointments: 0,
+        upcomingOrActiveCount: 0,
+      },
+      summaryLine: `**Appointment Status (${scopeLabel}):** No appointments are currently recorded in the hospital database under your account.`,
+    };
+  }
+
+  // Sort most recent / upcoming dates first without mutating DB values
+  const sorted = [...rows].sort((a, b) =>
+    String(b.appointment_date || '').localeCompare(String(a.appointment_date || ''))
+  );
+
+  const activeCount = sorted.filter(
+    (r) => r.status && ACTIVE_APPOINTMENT_STATUSES.includes(r.status as any)
+  ).length;
+
+  const missingFieldLabels = new Set<string>();
+  const entrySummaries = sorted.slice(0, 3).map((apt) => {
+    const idStr = apt.appointment_id?.trim() ? `#${apt.appointment_id.trim()}` : 'ID not recorded';
+    const statusStr = apt.status?.trim() || 'status not recorded';
+    const dateStr = apt.appointment_date?.trim() || 'date not recorded';
+    const timeStr = apt.appointment_time?.trim() || null;
+    const branchStr = apt.branch_name?.trim() || null;
+
+    if (!apt.appointment_time?.trim()) missingFieldLabels.add('appointment time');
+    if (!apt.status?.trim()) missingFieldLabels.add('status');
+    if (!apt.appointment_date?.trim()) missingFieldLabels.add('appointment date');
+
+    const details: string[] = [`${idStr}: **${statusStr}** on ${dateStr}`];
+    if (timeStr) details.push(`at ${timeStr}`);
+    if (branchStr) details.push(`(${branchStr})`);
+    return details.join(' ');
+  });
+
+  const missingNote =
+    missingFieldLabels.size > 0
+      ? ` *(Some optional or unpopulated fields—${Array.from(missingFieldLabels).join(', ')}—are not recorded in the database.)*`
+      : '';
+
+  return {
+    metric: 'my_appointments',
+    status: 'ok',
+    scope: 'self',
+    table: 'public.silver_appointments',
+    data: {
+      totalMatchingAppointments: sorted.length,
+      upcomingOrActiveCount: activeCount,
+      latestAppointmentId: sorted[0]?.appointment_id?.trim() || null,
+      latestAppointmentStatus: sorted[0]?.status?.trim() || null,
+      latestAppointmentDate: sorted[0]?.appointment_date?.trim() || null,
+    },
+    summaryLine:
+      `**Appointment Status (${scopeLabel}):** Found **${sorted.length.toLocaleString()}** recorded appointment${sorted.length === 1 ? '' : 's'} (**${activeCount.toLocaleString()}** scheduled/confirmed). ` +
+      `Latest: ${entrySummaries.join('; ')}.${missingNote}`,
   };
 }
 
@@ -1094,6 +1307,14 @@ export async function executeLiveHospitalQueries(
             user
           );
           break;
+        case 'my_appointments':
+          outcome = await queryMyAppointmentStatus(
+            client,
+            clock,
+            authDecision.scope || 'self',
+            user
+          );
+          break;
         case 'staff_assigned_to_doctors':
           outcome = await queryStaffAssignedToDoctorsCount(
             client,
@@ -1164,8 +1385,8 @@ export async function executeLiveHospitalQueries(
 }
 
 /**
- * Combines live Supabase database query output with Railway RAG knowledge output
- * for hybrid questions, keeping live numeric results authoritative.
+ * Combines live Supabase database query output with document-grounded RAG knowledge output
+ * for hybrid questions, keeping live database results authoritative and blocking ungrounded filler.
  */
 export function combineHybridResponses(
   liveBundle: LiveHospitalQueryBundle,
@@ -1175,10 +1396,7 @@ export function combineHybridResponses(
   const parts: string[] = [liveBundle.formattedReply];
 
   const cleanedRag = (ragAnswer || '').trim();
-  const isUnhelpfulRag =
-    !cleanedRag ||
-    /^i\s+don'?t\s+know\.?$/i.test(cleanedRag) ||
-    /^i\s+do\s+not\s+know\.?$/i.test(cleanedRag);
+  const isUnhelpfulRag = !cleanedRag || isUnhelpfulRagAnswer(cleanedRag);
 
   if (!isUnhelpfulRag) {
     parts.push(`**Hospital Knowledge Base Guidance**\n${cleanedRag}`);

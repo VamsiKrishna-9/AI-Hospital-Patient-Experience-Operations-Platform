@@ -68,6 +68,126 @@ export interface RetrievedRagChunk {
   similarity: number;
 }
 
+/**
+ * Exact standardized response when a question is unrelated to MediAI
+ * or unsupported by retrieved authorized MediAI knowledge-base documents.
+ */
+export const STRICT_RAG_UNSUPPORTED_MESSAGE =
+  "I couldn't find information about this topic in the authorized MediAI knowledge base. Please ask a MediAI-related question.";
+
+/**
+ * Strict document-grounded system prompt enforced whenever an LLM generates
+ * an answer from authorized MediAI knowledge-base chunks.
+ */
+export const STRICT_RAG_GROUNDED_SYSTEM_PROMPT =
+  'You are the MediAI Hospital Assistant. Answer exclusively using the supplied authorized MediAI knowledge-base context. Do not use general knowledge, pretrained knowledge, assumptions, or external information to fill gaps. If the context does not explicitly support the answer, respond that the information is unavailable in the authorized MediAI knowledge base.';
+
+/**
+ * Empirically calibrated cosine similarity threshold for 384-dim FastEmbed
+ * (`sentence-transformers/all-MiniLM-L6-v2`) embeddings:
+ * - Supported MediAI queries score 0.545 - 0.763
+ * - Weakly related unsupported hospital queries score ~0.334
+ * - Irrelevant / general-knowledge queries score 0.036 - 0.157
+ */
+export const DEFAULT_RAG_SIMILARITY_THRESHOLD = 0.38;
+
+export function getRagSimilarityThreshold(): number {
+  const raw = process.env.RAG_SIMILARITY_THRESHOLD;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Number.parseFloat(raw.trim());
+    if (Number.isFinite(parsed)) {
+      return Number(Math.min(0.85, Math.max(0.2, parsed)).toFixed(4));
+    }
+  }
+  return DEFAULT_RAG_SIMILARITY_THRESHOLD;
+}
+
+export interface RagRetrievalValidationResult {
+  hasRelevantContext: boolean;
+  relevantChunks: RetrievedRagChunk[];
+  topSimilarity: number;
+  threshold: number;
+  rejectedUnauthorizedCount: number;
+  rejectedWeakCount: number;
+  hasMultipleDocuments: boolean;
+  documentTitles: string[];
+}
+
+/**
+ * Strict retrieval validation gate:
+ * 1. Filters out any chunk outside `allowedCategories` (blocks cross-role leaks).
+ * 2. Filters out any chunk below the configured similarity `threshold` (blocks weak/irrelevant hits).
+ * 3. Never treats an empty or weak retrieval result as permission for general LLM fallback.
+ */
+export function validateRetrievedRagChunks(
+  chunks: RetrievedRagChunk[],
+  allowedCategories: RagCategory[],
+  threshold?: number
+): RagRetrievalValidationResult {
+  const effectiveThreshold =
+    typeof threshold === 'number' && Number.isFinite(threshold)
+      ? Number(Math.min(0.85, Math.max(0.2, threshold)).toFixed(4))
+      : getRagSimilarityThreshold();
+
+  if (!Array.isArray(chunks) || chunks.length === 0 || allowedCategories.length === 0) {
+    return {
+      hasRelevantContext: false,
+      relevantChunks: [],
+      topSimilarity: 0,
+      threshold: effectiveThreshold,
+      rejectedUnauthorizedCount: Array.isArray(chunks) ? chunks.length : 0,
+      rejectedWeakCount: 0,
+      hasMultipleDocuments: false,
+      documentTitles: [],
+    };
+  }
+
+  const authorizedOnly = filterChunksByAuthorizedCategories(chunks, allowedCategories);
+  const rejectedUnauthorizedCount = Math.max(0, chunks.length - authorizedOnly.length);
+
+  const relevantChunks = authorizedOnly
+    .filter((chunk) => {
+      const score = Number(chunk.similarity);
+      const hasContent = typeof chunk.content === 'string' && chunk.content.trim().length > 0;
+      return hasContent && Number.isFinite(score) && score >= effectiveThreshold;
+    })
+    .sort((a, b) => Number(b.similarity) - Number(a.similarity));
+
+  const rejectedWeakCount = Math.max(0, authorizedOnly.length - relevantChunks.length);
+  const topSimilarity =
+    relevantChunks.length > 0
+      ? Number(Number(relevantChunks[0].similarity).toFixed(4))
+      : authorizedOnly.length > 0
+      ? Number(Math.max(...authorizedOnly.map((c) => Number(c.similarity) || 0)).toFixed(4))
+      : 0;
+
+  const distinctDocKeys = new Set<string>();
+  const documentTitles: string[] = [];
+  const seenTitles = new Set<string>();
+
+  for (const chunk of relevantChunks) {
+    const key = (chunk.document_id || chunk.title || chunk.file_name || '').trim().toLowerCase();
+    if (key) distinctDocKeys.add(key);
+    const title = (chunk.title || chunk.file_name || '').trim();
+    if (title && !seenTitles.has(title.toLowerCase())) {
+      seenTitles.add(title.toLowerCase());
+      documentTitles.push(title);
+    }
+  }
+
+  return {
+    hasRelevantContext: relevantChunks.length > 0,
+    relevantChunks,
+    topSimilarity,
+    threshold: effectiveThreshold,
+    rejectedUnauthorizedCount,
+    rejectedWeakCount,
+    hasMultipleDocuments: distinctDocKeys.size > 1 || documentTitles.length > 1,
+    documentTitles,
+  };
+}
+
+
 export interface FileValidationOutcome {
   valid: boolean;
   fileType?: RagFileType;
@@ -311,7 +431,7 @@ export interface EmbeddingGenerationResult {
 }
 
 const RAILWAY_EMBED_BATCH_SIZE = 50; // Safely below Railway FastAPI maxItems: 200
-const RAILWAY_EMBED_TIMEOUT_MS = 60000; // Accommodates SentenceTransformers CPU inference & cold starts
+const RAILWAY_EMBED_TIMEOUT_MS = 65000; // Accommodates Render cold starts & FastEmbed CPU inference
 
 export function resolveRailwayEmbedEndpoint(baseUrl: string): string {
   const cleanedBase = (baseUrl || '')
@@ -392,7 +512,7 @@ async function fetchRailwayEmbeddingBatch(
           ok: false,
           statusCode: res.status,
           retryable: false,
-          error: `Railway embedding authentication failed (HTTP ${res.status}). Verify RAG_API_KEY on the MediAI server matches the Railway Advanced RAG service.`,
+          error: `RAG embedding authentication failed (HTTP ${res.status}). Verify RAG_API_KEY on the MediAI server matches the MediAI Advanced RAG service.`,
         };
       }
 
@@ -401,7 +521,7 @@ async function fetchRailwayEmbeddingBatch(
           ok: false,
           statusCode: res.status,
           retryable: false,
-          error: `Railway embedding request rejected (HTTP 422): ${detail || 'Invalid texts payload.'}`,
+          error: `RAG embedding request rejected (HTTP 422): ${detail || 'Invalid texts payload.'}`,
         };
       }
 
@@ -409,7 +529,7 @@ async function fetchRailwayEmbeddingBatch(
         ok: false,
         statusCode: res.status,
         retryable: res.status >= 500 || res.status === 429,
-        error: `Railway embedding service returned HTTP ${res.status}${detail ? `: ${detail}` : '.'}`,
+        error: `RAG embedding service returned HTTP ${res.status}${detail ? `: ${detail}` : '.'}`,
       };
     }
 
@@ -1192,14 +1312,38 @@ export async function deleteRagDocument(
 }
 
 /**
- * Detects whether a Railway RAG reply is an ungrounded "I Don't Know" fallback.
+ * Detects whether an upstream RAG or LLM reply is an ungrounded "I Don't Know",
+ * unavailable-context refusal, or general-LLM conversational deflection
+ * (e.g., "I'm not sure which hospital you're asking about...").
  */
 export function isUnhelpfulRagAnswer(answer: string | null | undefined): boolean {
   const cleaned = (answer || '').trim();
   if (!cleaned) return true;
-  return /^i\s+(?:don'?t|do\s+not)\s+know(?:\b|\s+based\s+on\s+the\s+provided\s+documents)?[\s.!]*$/i.test(
-    cleaned
-  );
+
+  const normalized = cleaned.replace(/[’‘]/g, "'");
+
+  if (
+    /^i\s+(?:don't|do\s+not)\s+know(?:\b|\s+based\s+on\s+the\s+provided\s+documents)?[\s.!]*$/i.test(
+      normalized
+    )
+  ) {
+    return true;
+  }
+
+  const refusalPatterns = [
+    /\bi\s+(?:don't|do\s+not)\s+know\s+based\s+on\s+the\s+provided\s+(?:documents?|context|information|sources?)\b/i,
+    /\bi\s+couldn't\s+find\s+information\s+about\s+this\s+topic\s+in\s+the\s+authorized\s+mediai\s+knowledge\s+base\b/i,
+    /\binformation\s+is\s+(?:not\s+available|unavailable)\s+in\s+the\s+(?:authorized\s+)?(?:mediai\s+)?(?:knowledge\s+base|provided\s+(?:documents?|context))\b/i,
+    /\b(?:not\s+(?:mentioned|covered|specified|included|supported|found)|no\s+(?:relevant\s+)?information(?:\s+is)?\s+(?:available|found|provided))\s+in\s+the\s+(?:supplied|provided|authorized)\s+(?:mediai\s+)?(?:documents?|context|knowledge\s+base|excerpts?)\b/i,
+    /\b(?:provided|supplied|authorized)\s+(?:mediai\s+)?(?:documents?|context|knowledge\s+base|excerpts?)\s+(?:do(?:es)?\s+not|don't)\s+(?:contain|include|mention|cover|specify|support)\b/i,
+    /\bi(?:'m|\s+am)\s+not\s+sure\s+which\s+hospital\s+you(?:'re|\s+are)\s+asking\s+about\b/i,
+    /\bcould\s+you\s+(?:please\s+)?let\s+me\s+know\s+the\s+name\s+or\s+location\b/i,
+    /\bfalls?\s+outside\s+my\s+scope\s+as\s+a\s+hospital\s+assistant\b/i,
+    /\bi(?:'m|\s+am)\s+sorry,?\s+but\s+i\s+(?:can't|cannot)\s+(?:answer|help\s+with)\s+(?:that|this)(?:\s+based\s+on\s+the\s+provided\s+(?:documents?|context))?[\s.!]*$/i,
+    /\bcontext\s+does\s+not\s+(?:explicitly\s+)?support\b/i,
+  ];
+
+  return refusalPatterns.some((pattern) => pattern.test(normalized));
 }
 
 /**
@@ -1285,53 +1429,135 @@ export function resolveFocusedRagCategoryFallbacks(
 }
 
 /**
- * Role-Filtered Retrieval Engine:
- * Queries Supabase pgvector (match_rag_documents) AND role-filtered FTS (search_rag_documents_by_role)
- * strictly restricted to `allowedCategories` and `Active` documents BEFORE results are returned.
- * Multi-category roles (e.g. Admin across 5 categories) use a wider candidate pool + hybrid vector/FTS
- * merging so relevant chunks from any authorized category are not crowded out.
+ * Checks whether active indexed RAG documents exist in Supabase for any of `allowedCategories`.
+ * Used strictly for server-side validation diagnostics — never exposes document contents.
  */
-export async function retrieveAuthorizedRagChunks(
+export async function hasActiveRagDocumentsForCategories(
+  client: SupabaseClient | null,
+  allowedCategories: RagCategory[]
+): Promise<boolean> {
+  if (!client || allowedCategories.length === 0) return false;
+  try {
+    const { count, error } = await client
+      .from('rag_documents')
+      .select('id', { count: 'exact', head: true })
+      .eq('processing_status', 'Active')
+      .in('category', allowedCategories);
+    if (error) return false;
+    return typeof count === 'number' && count > 0;
+  } catch {
+    return false;
+  }
+}
+
+export interface AuthorizedRagRetrievalOutcome {
+  chunks: RetrievedRagChunk[];
+  vectorSearchRan: boolean;
+  ftsSearchRan: boolean;
+  hasActiveDocuments: boolean;
+}
+
+/**
+ * Role-Filtered Retrieval Engine with Diagnostics:
+ * Queries Supabase pgvector (match_rag_documents) AND role-filtered FTS (search_rag_documents_by_role)
+ * strictly restricted to `allowedCategories`, `Active` documents, and the configured similarity
+ * threshold BEFORE results are returned.
+ * Also reports whether live vector search ran cleanly over active indexed documents so callers
+ * can enforce strict unsupported-topic rejection without triggering upstream LLM errors.
+ */
+export async function retrieveAuthorizedRagChunksWithDiagnostics(
   client: SupabaseClient | null,
   question: string,
   allowedCategories: RagCategory[],
   railwayConfig: { baseUrl: string; apiKey: string },
-  matchCount = 5
-): Promise<RetrievedRagChunk[]> {
+  matchCount = 5,
+  similarityThreshold?: number
+): Promise<AuthorizedRagRetrievalOutcome> {
   if (!client || allowedCategories.length === 0 || !question.trim()) {
-    return [];
+    return {
+      chunks: [],
+      vectorSearchRan: false,
+      ftsSearchRan: false,
+      hasActiveDocuments: false,
+    };
   }
+
+  const effectiveThreshold =
+    typeof similarityThreshold === 'number' && Number.isFinite(similarityThreshold)
+      ? Number(Math.min(0.85, Math.max(0.2, similarityThreshold)).toFixed(4))
+      : getRagSimilarityThreshold();
 
   const effectiveMatchCount =
     allowedCategories.length > 2 ? Math.max(matchCount, allowedCategories.length * 3) : matchCount;
 
   try {
-    // Run pgvector cosine similarity search and role-filtered FTS in parallel
-    const [vecChunks, ftsChunks] = await Promise.all([
-      (async (): Promise<RetrievedRagChunk[]> => {
+    const focusedSubsets =
+      allowedCategories.length > 2
+        ? resolveFocusedRagCategoryFallbacks(question, allowedCategories, [])
+        : [];
+
+    // Run pgvector cosine similarity search, role-filtered FTS, and active-doc check in parallel
+    const [vecResult, ftsResult, hasActiveDocuments] = await Promise.all([
+      (async (): Promise<{ chunks: RetrievedRagChunk[]; ran: boolean }> => {
         try {
           const queryEmb = await generateRealEmbeddings([question], railwayConfig);
           if (queryEmb.success && queryEmb.embeddings && queryEmb.embeddings[0]) {
-            const { data: vecMatches, error: vecErr } = await client.rpc('match_rag_documents', {
-              query_embedding: `[${queryEmb.embeddings[0].join(',')}]`,
+            const vectorLiteral = `[${queryEmb.embeddings[0].join(',')}]`;
+
+            const primaryQuery = client.rpc('match_rag_documents', {
+              query_embedding: vectorLiteral,
               allowed_categories: allowedCategories,
               match_count: effectiveMatchCount,
-              match_threshold: 0.2,
+              match_threshold: effectiveThreshold,
             });
 
-            if (!vecErr && Array.isArray(vecMatches) && vecMatches.length > 0) {
-              return filterChunksByAuthorizedCategories(
-                vecMatches as RetrievedRagChunk[],
-                allowedCategories
-              );
+            // For multi-category roles (e.g., Admin), also run focused category subset query so
+            // relevant role-specific chunks are never crowded out by other categories.
+            const focusedQueries = focusedSubsets.slice(0, 1).map((subset) =>
+              client.rpc('match_rag_documents', {
+                query_embedding: vectorLiteral,
+                allowed_categories: subset,
+                match_count: Math.max(6, matchCount),
+                match_threshold: effectiveThreshold,
+              })
+            );
+
+            const [primaryRes, ...focusedResList] = await Promise.all([
+              primaryQuery,
+              ...focusedQueries,
+            ]);
+
+            if (!primaryRes.error) {
+              const combined: RetrievedRagChunk[] = [];
+              const seenIds = new Set<string>();
+              const appendRows = (rows: unknown) => {
+                if (!Array.isArray(rows)) return;
+                for (const row of filterChunksByAuthorizedCategories(
+                  rows as RetrievedRagChunk[],
+                  allowedCategories
+                )) {
+                  if (!seenIds.has(row.chunk_id)) {
+                    seenIds.add(row.chunk_id);
+                    combined.push(row);
+                  }
+                }
+              };
+
+              // Prioritize focused-category matches alongside primary matches
+              for (const fRes of focusedResList) {
+                if (!fRes.error) appendRows(fRes.data);
+              }
+              appendRows(primaryRes.data);
+
+              return { chunks: combined, ran: true };
             }
           }
         } catch (err: any) {
-          console.warn('[Role-Based RAG] Vector retrieval notice:', err?.message || err);
+          console.log('[Role-Based RAG] Vector retrieval notice:', err?.message || err);
         }
-        return [];
+        return { chunks: [], ran: false };
       })(),
-      (async (): Promise<RetrievedRagChunk[]> => {
+      (async (): Promise<{ chunks: RetrievedRagChunk[]; ran: boolean }> => {
         try {
           const { data: ftsMatches, error: ftsErr } = await client.rpc(
             'search_rag_documents_by_role',
@@ -1342,62 +1568,123 @@ export async function retrieveAuthorizedRagChunks(
             }
           );
 
-          if (!ftsErr && Array.isArray(ftsMatches) && ftsMatches.length > 0) {
-            const normalized = ftsMatches.map((row: any) => ({
-              chunk_id: row.chunk_id,
-              document_id: row.document_id,
-              category: row.category as RagCategory,
-              title: row.title,
-              file_name: row.file_name,
-              chunk_index: row.chunk_index,
-              content: row.content,
-              metadata: row.metadata || {},
-              similarity: Number(row.rank || 0),
-            }));
-            return filterChunksByAuthorizedCategories(normalized, allowedCategories);
+          if (!ftsErr) {
+            if (Array.isArray(ftsMatches) && ftsMatches.length > 0) {
+              const normalized = ftsMatches.map((row: any) => ({
+                chunk_id: row.chunk_id,
+                document_id: row.document_id,
+                category: row.category as RagCategory,
+                title: row.title,
+                file_name: row.file_name,
+                chunk_index: row.chunk_index,
+                content: row.content,
+                metadata: row.metadata || {},
+                similarity: Number(row.rank || 0),
+              }));
+              return {
+                chunks: filterChunksByAuthorizedCategories(normalized, allowedCategories),
+                ran: true,
+              };
+            }
+            return { chunks: [], ran: true };
           }
         } catch (err: any) {
-          console.warn('[Role-Based RAG] FTS retrieval notice:', err?.message || err);
+          console.log('[Role-Based RAG] FTS retrieval notice:', err?.message || err);
         }
-        return [];
+        return { chunks: [], ran: false };
       })(),
+      hasActiveRagDocumentsForCategories(client, allowedCategories),
     ]);
 
+    const vecChunks = vecResult.chunks;
+    const ftsChunks = ftsResult.chunks;
+
     if (vecChunks.length === 0 && ftsChunks.length === 0) {
-      return [];
+      return {
+        chunks: [],
+        vectorSearchRan: vecResult.ran,
+        ftsSearchRan: ftsResult.ran,
+        hasActiveDocuments,
+      };
     }
 
     if (vecChunks.length === 0) {
-      return ftsChunks.slice(0, effectiveMatchCount);
+      const validatedFts = validateRetrievedRagChunks(
+        ftsChunks,
+        allowedCategories,
+        effectiveThreshold
+      );
+      return {
+        chunks: validatedFts.relevantChunks.slice(0, effectiveMatchCount),
+        vectorSearchRan: vecResult.ran,
+        ftsSearchRan: ftsResult.ran,
+        hasActiveDocuments,
+      };
     }
 
     // Merge pgvector + FTS matches by chunk_id, giving a small bounded lexical boost for exact keyword hits
+    // without ever inflating weak FTS-only noise above the strict similarity threshold
     const mergedById = new Map<string, RetrievedRagChunk>();
     for (const chunk of vecChunks) {
       mergedById.set(chunk.chunk_id, { ...chunk });
     }
     for (const fts of ftsChunks) {
       const existing = mergedById.get(fts.chunk_id);
-      const lexicalBoost = Math.min(0.15, Math.max(0.03, Number(fts.similarity) * 0.25));
+      const lexicalBoost = Math.min(0.12, Math.max(0.02, Number(fts.similarity) * 0.2));
       if (existing) {
-        existing.similarity = Number((existing.similarity + lexicalBoost).toFixed(4));
+        existing.similarity = Number(Math.min(1, existing.similarity + lexicalBoost).toFixed(4));
       } else {
         mergedById.set(fts.chunk_id, {
           ...fts,
-          similarity: Number(Math.min(0.65, Math.max(0.22, Number(fts.similarity) + 0.2)).toFixed(4)),
+          similarity: Number(Math.min(0.75, Math.max(0, Number(fts.similarity))).toFixed(4)),
         });
       }
     }
 
-    const merged = filterChunksByAuthorizedCategories(
+    const validated = validateRetrievedRagChunks(
       Array.from(mergedById.values()),
-      allowedCategories
-    ).sort((a, b) => b.similarity - a.similarity);
+      allowedCategories,
+      effectiveThreshold
+    );
 
-    return merged.slice(0, effectiveMatchCount);
+    return {
+      chunks: validated.relevantChunks.slice(0, effectiveMatchCount),
+      vectorSearchRan: vecResult.ran,
+      ftsSearchRan: ftsResult.ran,
+      hasActiveDocuments,
+    };
   } catch (err: any) {
-    console.warn('[Role-Based RAG] Role-filtered retrieval check notice:', err?.message || err);
+    console.log('[Role-Based RAG] Role-filtered retrieval check notice:', err?.message || err);
   }
 
-  return [];
+  return {
+    chunks: [],
+    vectorSearchRan: false,
+    ftsSearchRan: false,
+    hasActiveDocuments: false,
+  };
 }
+
+/**
+ * Role-Filtered Retrieval Engine (backwards-compatible chunk array wrapper).
+ */
+export async function retrieveAuthorizedRagChunks(
+  client: SupabaseClient | null,
+  question: string,
+  allowedCategories: RagCategory[],
+  railwayConfig: { baseUrl: string; apiKey: string },
+  matchCount = 5,
+  similarityThreshold?: number
+): Promise<RetrievedRagChunk[]> {
+  const result = await retrieveAuthorizedRagChunksWithDiagnostics(
+    client,
+    question,
+    allowedCategories,
+    railwayConfig,
+    matchCount,
+    similarityThreshold
+  );
+  return result.chunks;
+}
+
+
