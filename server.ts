@@ -32,7 +32,6 @@ import {
   type RetrievedRagChunk,
 } from './src/server/roleBasedRag';
 import {
-  classifyChatIntent,
   executeLiveHospitalQueries,
   combineHybridResponses,
   VerifiedChatUserContext,
@@ -48,6 +47,15 @@ import {
   isSessionOwnedByAnotherUser,
   type StoredConversation,
 } from './src/server/aiConversations';
+import {
+  getSessionHistory,
+  recordSessionTurn,
+  clearSessionHistory,
+  classifyConversationIntent,
+  generateGeneralConversationReply,
+  answerHistoryQuestion,
+  type ConversationIntent,
+} from './src/server/chatSessionMemory';
 import {
   PatientProfile,
   DoctorInfo,
@@ -8101,7 +8109,6 @@ export async function invokeGeminiRoleBasedRagFallback(params: {
           contents: prompt,
           config: {
             systemInstruction,
-            temperature: 0,
           },
         });
         const text = (response.text || '').trim();
@@ -8389,8 +8396,9 @@ app.delete('/api/ai/conversations/:id', async (req: Request, res: Response) => {
     });
   }
 
-  // Best-effort cleanup of the remote Railway RAG session associated with this conversation
+  // Clean up local session memory & best-effort remote RAG session associated with this conversation
   if (result.deletedSessionId) {
+    clearSessionHistory(result.deletedSessionId);
     const { baseUrl, apiKey } = getRailwayRagConfig();
     if (apiKey) {
       fetch(`${baseUrl}/api/rag/session/${encodeURIComponent(result.deletedSessionId)}`, {
@@ -8515,9 +8523,13 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     assistantContent: string;
     sources?: any[];
     queryMode: string;
+    intent: ConversationIntent;
     asOf?: string;
     isError?: boolean;
   }): Promise<{ conversationId?: string; conversationTitle?: string }> => {
+    // Always record completed (human, ai) turn in strict session-isolated memory (after routing)
+    recordSessionTurn(sessionId, question, turn.assistantContent, turn.intent);
+
     if (!activeConversation || !verifiedRole || !verifiedUserId) {
       return {};
     }
@@ -8540,12 +8552,91 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     };
   };
 
-  // Detect whether question needs live Supabase queries, static RAG knowledge, or hybrid combination
-  const intent = classifyChatIntent(question);
+  // Load prior chronological conversation history for this session BEFORE routing or storing the current turn
+  const priorSessionHistory = await getSessionHistory(supabaseAdmin, {
+    sessionId,
+    activeConversation,
+    owner: verifiedRole && verifiedUserId ? { userId: verifiedUserId, role: verifiedRole } : null,
+  });
+
+  // 5-way intent routing (GENERAL, HISTORY, LIVE_DB, HYBRID, DOCUMENT) with contextual follow-up resolution
+  const routed = await classifyConversationIntent(question, priorSessionHistory);
+  const intent = routed.liveClassification;
+  const effectiveQuestion = routed.resolvedQuestion || question;
   const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+  // 0A. GENERAL CONVERSATION MODE: greetings, pleasantries, thanks, assistant identity (never invokes RAG/vector search)
+  if (routed.intent === 'GENERAL') {
+    const generalReply = await generateGeneralConversationReply({
+      question,
+      verifiedRole,
+      priorHistory: priorSessionHistory,
+    });
+
+    logSafeRagDiagnostics({
+      mode: 'general',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway: [],
+      authorizedChunks: [],
+    });
+
+    const convMeta = await persistTurnIfOwned({
+      assistantContent: generalReply,
+      sources: [],
+      queryMode: 'general',
+      intent: 'GENERAL',
+    });
+
+    return res.json({
+      success: true,
+      reply: generalReply,
+      sessionId,
+      ...convMeta,
+      timestamp,
+      ...(verifiedRole ? { userRole: verifiedRole } : {}),
+      authorizedCategories: allowedCategories,
+      queryMode: 'general',
+      intent: 'GENERAL',
+      isConfigured: true,
+    });
+  }
+
+  // 0B. HISTORY MODE: strictly answer from stored chronological session turns (never invokes RAG/vector search)
+  if (routed.intent === 'HISTORY') {
+    const historyReply = answerHistoryQuestion(question, priorSessionHistory);
+
+    logSafeRagDiagnostics({
+      mode: 'history',
+      verifiedRole,
+      allowedCategories,
+      categoriesSentToRailway: [],
+      authorizedChunks: [],
+    });
+
+    const convMeta = await persistTurnIfOwned({
+      assistantContent: historyReply,
+      sources: [],
+      queryMode: 'history',
+      intent: 'HISTORY',
+    });
+
+    return res.json({
+      success: true,
+      reply: historyReply,
+      sessionId,
+      ...convMeta,
+      timestamp,
+      ...(verifiedRole ? { userRole: verifiedRole } : {}),
+      authorizedCategories: allowedCategories,
+      queryMode: 'history',
+      intent: 'HISTORY',
+      isConfigured: true,
+    });
+  }
+
   // 1. LIVE DATABASE MODE: answer strictly from live Supabase Silver queries (never rely on RAG for numeric counts)
-  if (intent.mode === 'live_db') {
+  if (routed.intent === 'LIVE_DB') {
     const liveBundle = await executeLiveHospitalQueries(supabaseAdmin, intent.metrics, userContext);
 
     logSafeRagDiagnostics({
@@ -8560,6 +8651,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       assistantContent: liveBundle.formattedReply,
       sources: liveBundle.sources,
       queryMode: 'live_db',
+      intent: 'LIVE_DB',
       asOf: liveBundle.asOfDisplay,
     });
 
@@ -8573,13 +8665,15 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       ...(verifiedRole ? { userRole: verifiedRole } : {}),
       authorizedCategories: allowedCategories,
       queryMode: 'live_db',
+      intent: 'LIVE_DB',
+      ...(routed.wasFollowUpResolved ? { resolvedQuestion: effectiveQuestion } : {}),
       asOf: liveBundle.asOfDisplay,
       isConfigured: true,
     });
   }
 
   // 2. HYBRID MODE: combine authorized live Supabase queries + strict document-grounded RAG retrieval
-  if (intent.mode === 'hybrid') {
+  if (routed.intent === 'HYBRID') {
     const similarityThreshold = getRagSimilarityThreshold();
     const [liveBundle, retrievalOutcome] = await Promise.all([
       executeLiveHospitalQueries(supabaseAdmin, intent.metrics, userContext),
@@ -8711,6 +8805,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       assistantContent: combinedReply,
       sources: mergedSources,
       queryMode: 'hybrid',
+      intent: 'HYBRID',
       asOf: liveBundle.asOfDisplay,
     });
 
@@ -8724,6 +8819,8 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       ...(verifiedRole ? { userRole: verifiedRole } : {}),
       authorizedCategories: allowedCategories,
       queryMode: 'hybrid',
+      intent: 'HYBRID',
+      ...(routed.wasFollowUpResolved ? { resolvedQuestion: effectiveQuestion } : {}),
       asOf: liveBundle.asOfDisplay,
       isConfigured: true,
     });
@@ -8745,7 +8842,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   const similarityThreshold = getRagSimilarityThreshold();
   const retrievalOutcome = await retrieveAuthorizedRagChunksWithDiagnostics(
     supabaseAdmin,
-    question,
+    effectiveQuestion,
     allowedCategories,
     { baseUrl, apiKey },
     allowedCategories.length > 2 ? 15 : 5,
@@ -8780,6 +8877,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       assistantContent: STRICT_RAG_UNSUPPORTED_MESSAGE,
       sources: [],
       queryMode: 'static_rag',
+      intent: 'DOCUMENT',
     });
 
     return res.json({
@@ -8791,13 +8889,15 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       ...(verifiedRole ? { userRole: verifiedRole } : {}),
       authorizedCategories: allowedCategories,
       queryMode: 'static_rag',
+      intent: 'DOCUMENT',
+      ...(routed.wasFollowUpResolved ? { resolvedQuestion: effectiveQuestion } : {}),
       isConfigured: true,
     });
   }
 
   const { outcome: ragOutcome, categoriesSentToRailway, focusedCategoriesUsed } =
     await invokeRailwayRagWithMultiCategorySupport({
-      question,
+      question: effectiveQuestion,
       sessionId,
       verifiedRole,
       allowedCategories,
@@ -8815,7 +8915,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   if (!finalRagOutcome.ok && !finalRagOutcome.authFailed && finalRagOutcome.serviceUnavailable) {
     if (retrievalValidation.hasRelevantContext) {
       const geminiFallback = await invokeGeminiRoleBasedRagFallback({
-        question,
+        question: effectiveQuestion,
         sessionId,
         verifiedRole,
         allowedCategories,
@@ -8842,7 +8942,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   if (finalRagOutcome.ok && isUnhelpfulRagAnswer(finalRagOutcome.answer)) {
     if (retrievalValidation.hasRelevantContext) {
       const geminiGrounded = await invokeGeminiRoleBasedRagFallback({
-        question,
+        question: effectiveQuestion,
         sessionId,
         verifiedRole,
         allowedCategories,
@@ -8942,6 +9042,7 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     assistantContent: finalRagOutcome.answer || '',
     sources: mappedRoleSources,
     queryMode: 'static_rag',
+    intent: 'DOCUMENT',
   });
 
   return res.json({
@@ -8954,6 +9055,8 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     ...(verifiedRole ? { userRole: verifiedRole } : {}),
     authorizedCategories: allowedCategories,
     queryMode: 'static_rag',
+    intent: 'DOCUMENT',
+    ...(routed.wasFollowUpResolved ? { resolvedQuestion: effectiveQuestion } : {}),
     isConfigured: true,
   });
 });
