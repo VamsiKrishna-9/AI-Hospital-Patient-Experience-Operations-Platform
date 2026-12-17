@@ -88,16 +88,6 @@ import {
   validateAppointmentTimeSlot,
   validateHospitalBranch,
 } from './src/server/bookingValidation';
-import {
-  createSupabaseVoiceBookingRepository,
-  getPatientVoiceNotifications,
-} from './src/server/voiceBookingEngine';
-import {
-  createVoiceBookingSession,
-  getOwnedVoiceBookingSession,
-  deleteOwnedVoiceBookingSession,
-  runVoiceBookingTurn,
-} from './src/server/voiceBookingGraph';
 
 // Load local .env only for variables that are missing or empty in the host environment.
 // Never overwrite non-empty server/hosting secrets (e.g., AI Studio / Cloud Run env vars).
@@ -3397,7 +3387,7 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
         labReports,
         prescriptions,
         feedbackList,
-        notifications: getPatientVoiceNotifications(patientId),
+        notifications: [],
         backendStatus: {
           connected: true,
           engine: 'Supabase PostgreSQL',
@@ -4239,174 +4229,6 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
     });
   }
 });
-
-// ============================================================================
-// 14B. AUTONOMOUS VOICE + TEXT APPOINTMENT BOOKING AGENT API (LANGGRAPH)
-//      Strictly scoped to verified Patient identity via authenticateToken + requirePatientRole
-// ============================================================================
-app.post(
-  '/api/voice-booking/session',
-  authenticateToken,
-  requirePatientRole,
-  async (req: Request, res: Response) => {
-    const patientId = (req as any).authenticatedPatientId as string;
-    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
-    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 16) : 'en-US';
-
-    const { session, greeting } = createVoiceBookingSession({
-      patientId,
-      userId,
-      language,
-    });
-
-    return res.status(201).json({
-      success: true,
-      session,
-      greeting,
-      hospitalTimezone: (() => {
-        try {
-          return getHospitalTimezone();
-        } catch {
-          return 'America/Los_Angeles';
-        }
-      })(),
-    });
-  }
-);
-
-app.get(
-  '/api/voice-booking/session/:sessionId',
-  authenticateToken,
-  requirePatientRole,
-  async (req: Request, res: Response) => {
-    const patientId = (req as any).authenticatedPatientId as string;
-    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
-    const sessionId = String(req.params.sessionId || '').trim();
-
-    const lookup = getOwnedVoiceBookingSession(sessionId, { patientId, userId });
-    if (lookup.status === 'ok') {
-      return res.json({ success: true, session: lookup.session });
-    }
-    if (lookup.status === 'forbidden') {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied: This voice booking session belongs to another patient.',
-      });
-    }
-    return res.status(404).json({ success: false, message: 'Voice booking session not found.' });
-  }
-);
-
-app.delete(
-  '/api/voice-booking/session/:sessionId',
-  authenticateToken,
-  requirePatientRole,
-  async (req: Request, res: Response) => {
-    const patientId = (req as any).authenticatedPatientId as string;
-    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
-    const sessionId = String(req.params.sessionId || '').trim();
-
-    const result = deleteOwnedVoiceBookingSession(sessionId, { patientId, userId });
-    if (result.status === 'not_found') {
-      return res.status(404).json({ success: false, message: 'Voice booking session not found.' });
-    }
-    if (result.status === 'forbidden') {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied: You can only close your own voice booking session.',
-      });
-    }
-
-    return res.json({ success: true, deletedSessionId: sessionId });
-  }
-);
-
-app.post(
-  '/api/voice-booking/turn',
-  authenticateToken,
-  requirePatientRole,
-  async (req: Request, res: Response) => {
-    const patientId = (req as any).authenticatedPatientId as string;
-    const userId = String((req as any).authUser?.id || (req as any).appUser?.id || patientId);
-
-    const rawSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
-    const utterance =
-      typeof req.body?.utterance === 'string'
-        ? req.body.utterance
-        : typeof req.body?.message === 'string'
-        ? req.body.message
-        : '';
-    const inputMode: 'voice' | 'text' = req.body?.inputMode === 'text' ? 'text' : 'voice';
-    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 16) : 'en-US';
-
-    if (!utterance.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please speak or type your appointment request.',
-      });
-    }
-
-    const client = isDatabaseConnected ? getSupabaseAdmin() : null;
-    if (!client) {
-      return res.status(503).json({
-        success: false,
-        message: 'Hospital appointment database is currently unavailable. Please try again shortly.',
-      });
-    }
-
-    // Auto-create an owned session if client omitted sessionId (never trusts client patientId)
-    let sessionId = rawSessionId;
-    if (!sessionId) {
-      const created = createVoiceBookingSession({ patientId, userId, language });
-      sessionId = created.session.sessionId;
-    }
-
-    try {
-      const repository = createSupabaseVoiceBookingRepository(client);
-      const outcome = await runVoiceBookingTurn({
-        sessionId,
-        patientId,
-        userId,
-        utterance,
-        inputMode,
-        language,
-        options: {
-          repository,
-        },
-      });
-
-      if (outcome.status === 'ok') {
-        return res.json(outcome.response);
-      }
-      if (outcome.status === 'invalid') {
-        return res.status(400).json({ success: false, message: outcome.message });
-      }
-      if (outcome.status === 'forbidden') {
-        return res.status(403).json({ success: false, message: outcome.message });
-      }
-      return res.status(404).json({ success: false, message: outcome.message });
-    } catch (err: any) {
-      console.error('[Voice Booking Agent] Turn processing error:', sanitizeError(err));
-      return res.status(500).json({
-        success: false,
-        message: 'Unable to process your booking request right now. Please try again.',
-      });
-    }
-  }
-);
-
-app.get(
-  '/api/voice-booking/notifications',
-  authenticateToken,
-  requirePatientRole,
-  async (req: Request, res: Response) => {
-    const patientId = (req as any).authenticatedPatientId as string;
-    return res.json({
-      success: true,
-      notifications: getPatientVoiceNotifications(patientId),
-    });
-  }
-);
 
 // 15. Cancel Appointment
 app.post('/api/booking/cancel', authenticateToken, requirePatientRole, async (req: Request, res: Response) => {
