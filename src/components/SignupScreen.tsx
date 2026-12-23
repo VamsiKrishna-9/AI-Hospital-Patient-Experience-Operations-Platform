@@ -33,10 +33,12 @@ import {
   SignupFormData,
   AuthResponse,
   AuthUser,
+  RegistrationDiagnostic,
 } from '../types/auth';
 import { PasswordStrengthIndicator } from './PasswordStrengthIndicator';
+import { RegistrationErrorAlert } from './RegistrationErrorAlert';
 import { authService } from '../services/authService';
-import { supabase } from '../services/supabaseClient';
+import { patientService } from '../services/patientService';
 import {
   calculatePasswordStrength,
   isValidEmail,
@@ -48,7 +50,14 @@ interface SignupScreenProps {
   onNavigate: (
     screen: ScreenState,
     role?: HospitalRole,
-    extra?: { patientId?: string; tempToken?: string; user?: AuthUser }
+    extra?: {
+      patientId?: string;
+      tempToken?: string;
+      user?: AuthUser;
+      token?: string;
+      prefillEmail?: string;
+      onboardingData?: { authUser: any; token: string };
+    }
   ) => void;
   selectedRole?: HospitalRole;
   onRoleChange?: (role: HospitalRole) => void;
@@ -93,48 +102,171 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [generalError, setGeneralError] = useState<string | null>(null);
+  const [errorDiagnostic, setErrorDiagnostic] = useState<RegistrationDiagnostic | null>(null);
   const [authResult, setAuthResult] = useState<AuthResponse | null>(null);
+
+  const focusFirstErrorField = (errors: Record<string, string>) => {
+    const fieldToElementId: Record<string, string> = {
+      fullName: 'reg-fullname',
+      email: 'reg-email',
+      phone: 'reg-phone',
+      dateOfBirth: 'reg-dob',
+      specialization: 'reg-doc-spec',
+      qualifications: 'reg-doc-qual',
+      doctorDepartment: 'reg-doc-dept',
+      staffDepartment: 'reg-staff-dept',
+      designation: 'reg-staff-desig',
+      password: 'reg-password',
+      confirmPassword: 'reg-confirm-password',
+      acceptTerms: 'reg-accept-terms',
+    };
+
+    const firstKey = Object.keys(fieldToElementId).find((key) => Boolean(errors[key]));
+    if (!firstKey || typeof document === 'undefined') return;
+    const el = document.getElementById(fieldToElementId[firstKey]);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.focus({ preventScroll: true });
+    }
+  };
+
+  const buildClientValidationDiagnostic = (
+    errors: Record<string, string>
+  ): RegistrationDiagnostic => {
+    const entries = Object.entries(errors).filter(([, msg]) => Boolean(msg));
+    return {
+      code: 'CLIENT_VALIDATION_ERROR',
+      title:
+        entries.length === 1
+          ? '1 registration field needs to be fixed'
+          : `${entries.length} registration fields need to be fixed`,
+      reason:
+        entries.length === 1
+          ? entries[0][1]
+          : 'Please review the highlighted fields below before submitting your registration.',
+      resolutionSteps: entries.slice(0, 5).map(([, msg]) => msg),
+      category: 'validation',
+      fieldErrors: errors,
+    };
+  };
 
   const handleGoogleSignUp = async () => {
     try {
       setIsGoogleLoading(true);
       setGeneralError(null);
-      const redirectTo = `${window.location.origin}/auth/callback`;
+      setErrorDiagnostic(null);
 
-      const { data, error: oauthError } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo,
-          skipBrowserRedirect: true,
-          queryParams: {
-            prompt: 'select_account',
-          },
-        },
-      });
+      const oauthResult = await authService.startGoogleOAuth();
 
-      if (oauthError) {
-        setGeneralError(oauthError.message || 'Failed to start Google sign-up.');
+      if (oauthResult.redirecting) {
+        return;
+      }
+
+      if (oauthResult.cancelled) {
         setIsGoogleLoading(false);
         return;
       }
 
-      if (data?.url) {
-        // Initiate top-level navigation to bypass iframe restrictions in AI Studio embedded Preview
-        try {
-          if (window.top && window.top !== window.self) {
-            window.top.location.href = data.url;
-          } else {
-            window.location.href = data.url;
+      if (!oauthResult.completed) {
+        const msg = oauthResult.error || 'Failed to start Google sign-up.';
+        setGeneralError(msg);
+        setErrorDiagnostic(
+          oauthResult.diagnostic || {
+            code: 'GOOGLE_OAUTH_ERROR',
+            title: 'Google sign-up could not be completed',
+            reason: msg,
+            resolutionSteps: [
+              'Ensure cookies and browser storage are enabled for this site.',
+              'Try clicking "Continue with Google" again or register using the email form below.',
+            ],
+            category: 'oauth_session',
+            suggestedActions: ['retry'],
           }
-        } catch {
-          window.location.href = data.url;
-        }
-      } else {
-        setGeneralError('Failed to retrieve authentication URL from Supabase.');
+        );
         setIsGoogleLoading(false);
+        return;
       }
+
+      if (oauthResult.status === 'needs_profile' && oauthResult.authUser && oauthResult.accessToken) {
+        authService.saveSession(
+          oauthResult.accessToken,
+          null,
+          oauthResult.refreshToken,
+          oauthResult.expiresAt
+        );
+        onNavigate('google-onboarding', 'patient', {
+          onboardingData: {
+            authUser: oauthResult.authUser,
+            token: oauthResult.accessToken,
+          },
+        });
+        setIsGoogleLoading(false);
+        return;
+      }
+
+      if (oauthResult.status === 'authenticated' && oauthResult.user && oauthResult.accessToken) {
+        const userRole = (oauthResult.role || oauthResult.user.role || 'patient') as HospitalRole;
+        authService.saveSession(
+          oauthResult.accessToken,
+          oauthResult.user,
+          oauthResult.refreshToken,
+          oauthResult.expiresAt
+        );
+        if (userRole === 'patient' && oauthResult.user.patient_id) {
+          patientService.setSession(
+            oauthResult.accessToken,
+            oauthResult.user.patient_id,
+            oauthResult.refreshToken,
+            oauthResult.expiresAt,
+            oauthResult.user
+          );
+        }
+        if (onRoleChange) onRoleChange(userRole);
+        const targetScreen: ScreenState =
+          userRole === 'doctor'
+            ? 'doctor-dashboard'
+            : userRole === 'staff'
+            ? 'staff-dashboard'
+            : userRole === 'admin'
+            ? 'admin-dashboard'
+            : 'patient-dashboard';
+        onNavigate(targetScreen, userRole, {
+          patientId: oauthResult.user.patient_id,
+          user: oauthResult.user,
+          token: oauthResult.accessToken,
+        });
+        setIsGoogleLoading(false);
+        return;
+      }
+
+      const msg = oauthResult.error || 'Unable to verify Google account profile.';
+      setGeneralError(msg);
+      setErrorDiagnostic(
+        oauthResult.diagnostic || {
+          code: 'GOOGLE_PROFILE_ERROR',
+          title: 'Unable to verify Google account profile',
+          reason: msg,
+          resolutionSteps: [
+            'Click "Continue with Google" again, or complete registration using the form below.',
+          ],
+          category: 'oauth_session',
+          suggestedActions: ['retry'],
+        }
+      );
+      setIsGoogleLoading(false);
     } catch (err: any) {
-      setGeneralError(err?.message || 'An unexpected error occurred while initiating Google sign-up.');
+      const msg = err?.message || 'An unexpected error occurred while initiating Google sign-up.';
+      setGeneralError(msg);
+      setErrorDiagnostic({
+        code: 'GOOGLE_OAUTH_EXCEPTION',
+        title: 'Google sign-up encountered an error',
+        reason: msg,
+        resolutionSteps: [
+          'Check your internet connection and ensure site storage is enabled, then try again.',
+        ],
+        category: 'oauth_session',
+        suggestedActions: ['retry'],
+      });
       setIsGoogleLoading(false);
     }
   };
@@ -144,13 +276,14 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
     setAccountType(newRole);
     setFieldErrors({});
     setGeneralError(null);
+    setErrorDiagnostic(null);
     setAuthResult(null);
     if (onRoleChange) {
       onRoleChange(newRole);
     }
   };
 
-  const validateForm = (): boolean => {
+  const validateForm = (): Record<string, string> => {
     const errors: Record<string, string> = {};
 
     // 1. Full Legal Name (all roles)
@@ -171,7 +304,7 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
     if (!phone.trim()) {
       errors.phone = 'Contact phone number is required.';
     } else if (!isValidPhone(phone)) {
-      errors.phone = 'Please provide a valid phone number (at least 7 digits).';
+      errors.phone = 'Please provide a valid phone number (7 to 15 digits).';
     }
 
     // 4. Date of Birth (Patient, Doctor, Staff)
@@ -230,16 +363,21 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
     }
 
     setFieldErrors(errors);
-    return Object.keys(errors).length === 0;
+    return errors;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setGeneralError(null);
+    setErrorDiagnostic(null);
     setAuthResult(null);
 
-    if (!validateForm()) {
-      setGeneralError('Please correct the highlighted fields before submitting.');
+    const clientErrors = validateForm();
+    if (Object.keys(clientErrors).length > 0) {
+      const diag = buildClientValidationDiagnostic(clientErrors);
+      setErrorDiagnostic(diag);
+      setGeneralError(diag.reason);
+      focusFirstErrorField(clientErrors);
       return;
     }
 
@@ -294,11 +432,36 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
       setAuthResult(response);
 
       if (!response.success) {
+        const rawErrors = response.errors || response.diagnostic?.fieldErrors || {};
+        const mappedErrors: Record<string, string> = {};
+        for (const [key, value] of Object.entries(rawErrors)) {
+          if (!value) continue;
+          if (key === 'department') {
+            mappedErrors[accountType === 'doctor' ? 'doctorDepartment' : 'staffDepartment'] = value;
+          } else {
+            mappedErrors[key] = value;
+          }
+        }
+        if (Object.keys(mappedErrors).length > 0) {
+          setFieldErrors((prev) => ({ ...prev, ...mappedErrors }));
+          focusFirstErrorField(mappedErrors);
+        }
+        setErrorDiagnostic(response.diagnostic || null);
         setGeneralError(response.message || 'Registration request could not be completed.');
       } else if (onRoleChange) {
         onRoleChange(response.role || accountType);
       }
     } catch {
+      setErrorDiagnostic({
+        code: 'NETWORK_UNREACHABLE',
+        title: 'Cannot reach the MediAI registration server',
+        reason: 'An unexpected network error occurred while submitting your registration.',
+        resolutionSteps: [
+          'Check your internet connection and click "Dismiss & Retry" below.',
+        ],
+        category: 'network',
+        suggestedActions: ['retry'],
+      });
       setGeneralError('An unexpected network error occurred while submitting registration.');
     } finally {
       setIsLoading(false);
@@ -502,16 +665,25 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
         </div>
       )}
 
-      {/* General Error Alert */}
-      {generalError && (
-        <div
-          role="alert"
-          className="mb-5 p-3.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 animate-in fade-in duration-200 flex items-start gap-2.5"
-        >
-          <AlertCircle size={16} className="text-rose-400 shrink-0 mt-0.5" />
-          <div className="leading-relaxed">{generalError}</div>
-        </div>
-      )}
+      {/* Actionable Diagnostic Error Alert */}
+      <RegistrationErrorAlert
+        diagnostic={errorDiagnostic}
+        fallbackMessage={generalError}
+        onSignIn={() =>
+          onNavigate('login', accountType, {
+            prefillEmail: email.trim().toLowerCase(),
+          })
+        }
+        onResetPassword={() =>
+          onNavigate('forgot-password', accountType, {
+            prefillEmail: email.trim().toLowerCase(),
+          })
+        }
+        onRetry={() => {
+          setErrorDiagnostic(null);
+          setGeneralError(null);
+        }}
+      />
 
       {/* Dynamic Role-Based Registration Form */}
       <form onSubmit={handleSubmit} className="space-y-4" noValidate>
@@ -942,6 +1114,7 @@ export const SignupScreen: React.FC<SignupScreenProps> = ({
         <div className="pt-1">
           <label className="flex items-start gap-2.5 text-xs text-slate-400 cursor-pointer select-none">
             <input
+              id="reg-accept-terms"
               type="checkbox"
               checked={acceptTerms}
               onChange={(e) => {

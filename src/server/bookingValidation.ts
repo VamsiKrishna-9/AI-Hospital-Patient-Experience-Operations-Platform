@@ -91,7 +91,7 @@ export function isValidTimezone(tz?: string | null): boolean {
  * - If set and invalid: throws a clear server configuration Error rather than silently defaulting.
  */
 export function getHospitalTimezone(): string {
-  const envTz = process.env.HOSPITAL_TIMEZONE?.trim();
+  const envTz = (process.env.HOSPITAL_TIMEZONE || process.env.VITE_HOSPITAL_TIMEZONE)?.trim();
   if (!envTz) {
     return DEFAULT_HOSPITAL_TIMEZONE;
   }

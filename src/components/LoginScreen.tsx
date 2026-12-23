@@ -15,26 +15,36 @@ import {
   CheckCircle2,
   ShieldCheck,
 } from 'lucide-react';
-import { HospitalRole, ScreenState, AuthUser } from '../types/auth';
+import { HospitalRole, ScreenState, AuthUser, RegistrationDiagnostic } from '../types/auth';
 import { authService } from '../services/authService';
-import { supabase } from '../services/supabaseClient';
+import { patientService } from '../services/patientService';
+import { RegistrationErrorAlert } from './RegistrationErrorAlert';
 
 interface LoginScreenProps {
   onNavigate: (
     screen: ScreenState,
     role?: HospitalRole,
-    extra?: { patientId?: string; tempToken?: string; user?: AuthUser }
+    extra?: {
+      patientId?: string;
+      tempToken?: string;
+      user?: AuthUser;
+      token?: string;
+      prefillEmail?: string;
+      onboardingData?: { authUser: any; token: string };
+    }
   ) => void;
   selectedRole: HospitalRole;
   onRoleChange: (role: HospitalRole) => void;
+  initialEmail?: string;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   onNavigate,
   selectedRole,
   onRoleChange,
+  initialEmail,
 }) => {
-  const [identifier, setIdentifier] = useState('');
+  const [identifier, setIdentifier] = useState(initialEmail || '');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
@@ -42,53 +52,125 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [oauthDiagnostic, setOauthDiagnostic] = useState<RegistrationDiagnostic | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
 
   const handleGoogleSignIn = async () => {
     try {
       setIsGoogleLoading(true);
       setError(null);
-      const redirectTo = `${window.location.origin}/auth/callback`;
+      setOauthDiagnostic(null);
 
-      const { data, error: oauthError } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo,
-          skipBrowserRedirect: true,
-          queryParams: {
-            prompt: 'select_account',
-          },
-        },
-      });
+      const oauthResult = await authService.startGoogleOAuth();
 
-      if (oauthError) {
-        setError(oauthError.message || 'Failed to start Google sign-in.');
+      if (oauthResult.redirecting) {
+        return;
+      }
+
+      if (oauthResult.cancelled) {
         setIsGoogleLoading(false);
         return;
       }
 
-      if (data?.url) {
-        // Initiate top-level navigation to bypass iframe restrictions in AI Studio embedded Preview
-        try {
-          if (window.top && window.top !== window.self) {
-            window.top.location.href = data.url;
-          } else {
-            window.location.href = data.url;
+      if (!oauthResult.completed) {
+        const msg = oauthResult.error || 'Failed to complete Google sign-in.';
+        setError(msg);
+        setOauthDiagnostic(
+          oauthResult.diagnostic || {
+            code: 'GOOGLE_OAUTH_ERROR',
+            title: 'Google sign-in could not be completed',
+            reason: msg,
+            resolutionSteps: [
+              'Ensure cookies and browser storage are enabled for this site.',
+              'Click "Continue with Google" again or sign in using your email and password below.',
+            ],
+            category: 'oauth_session',
+            suggestedActions: ['retry'],
           }
-        } catch {
-          window.location.href = data.url;
-        }
-      } else {
-        setError('Failed to retrieve authentication URL from Supabase.');
+        );
         setIsGoogleLoading(false);
+        return;
       }
+
+      if (oauthResult.status === 'needs_profile' && oauthResult.authUser && oauthResult.accessToken) {
+        authService.saveSession(
+          oauthResult.accessToken,
+          null,
+          oauthResult.refreshToken,
+          oauthResult.expiresAt
+        );
+        onNavigate('google-onboarding', 'patient', {
+          onboardingData: {
+            authUser: oauthResult.authUser,
+            token: oauthResult.accessToken,
+          },
+        });
+        setIsGoogleLoading(false);
+        return;
+      }
+
+      if (oauthResult.status === 'authenticated' && oauthResult.user && oauthResult.accessToken) {
+        const userRole = (oauthResult.role || oauthResult.user.role || 'patient') as HospitalRole;
+        authService.saveSession(
+          oauthResult.accessToken,
+          oauthResult.user,
+          oauthResult.refreshToken,
+          oauthResult.expiresAt
+        );
+        if (userRole === 'patient' && oauthResult.user.patient_id) {
+          patientService.setSession(
+            oauthResult.accessToken,
+            oauthResult.user.patient_id,
+            oauthResult.refreshToken,
+            oauthResult.expiresAt,
+            oauthResult.user
+          );
+        }
+        onRoleChange(userRole);
+        const targetScreen: ScreenState =
+          userRole === 'doctor'
+            ? 'doctor-dashboard'
+            : userRole === 'staff'
+            ? 'staff-dashboard'
+            : userRole === 'admin'
+            ? 'admin-dashboard'
+            : 'patient-dashboard';
+        onNavigate(targetScreen, userRole, {
+          patientId: oauthResult.user.patient_id,
+          user: oauthResult.user,
+          token: oauthResult.accessToken,
+        });
+        setIsGoogleLoading(false);
+        return;
+      }
+
+      const fallbackMsg = oauthResult.error || 'Unable to verify Google account profile.';
+      setError(fallbackMsg);
+      setOauthDiagnostic(
+        oauthResult.diagnostic || {
+          code: 'GOOGLE_PROFILE_ERROR',
+          title: 'Unable to verify Google account profile',
+          reason: fallbackMsg,
+          resolutionSteps: ['Try clicking "Continue with Google" again.'],
+          category: 'oauth_session',
+          suggestedActions: ['retry'],
+        }
+      );
+      setIsGoogleLoading(false);
     } catch (err: any) {
-      setError(err?.message || 'An unexpected error occurred while initiating Google sign-in.');
+      const msg = err?.message || 'An unexpected error occurred while initiating Google sign-in.';
+      setError(msg);
+      setOauthDiagnostic({
+        code: 'GOOGLE_OAUTH_EXCEPTION',
+        title: 'Google sign-in encountered an error',
+        reason: msg,
+        resolutionSteps: ['Check your internet connection and ensure site storage is enabled, then try again.'],
+        category: 'oauth_session',
+        suggestedActions: ['retry'],
+      });
       setIsGoogleLoading(false);
     }
   };
-
-
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -101,10 +183,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         );
         const searchParams = new URLSearchParams(search);
 
-        const isSignupConfirmation =
-          hashParams.get('type') === 'signup' ||
-          searchParams.get('type') === 'signup' ||
-          hashParams.has('access_token');
+        const typeParam = hashParams.get('type') || searchParams.get('type');
+        const isSignupConfirmation = typeParam === 'signup';
+        const isRecovery = typeParam === 'recovery';
+
+        // If an OAuth PKCE code or implicit access_token landed here outside /auth/callback, hand off cleanly
+        if (
+          !isSignupConfirmation &&
+          !isRecovery &&
+          (searchParams.has('code') || hashParams.has('access_token'))
+        ) {
+          onNavigate('auth-callback');
+          return;
+        }
 
         const errorDesc =
           hashParams.get('error_description') ||
@@ -125,17 +216,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       }
     }
 
-    const remembered = authService.getRememberedIdentity();
-    if (remembered && remembered.email) {
-      setIdentifier(remembered.email);
-      setRememberMe(true);
+    if (initialEmail && initialEmail.trim()) {
+      setIdentifier(initialEmail.trim());
+    } else {
+      const remembered = authService.getRememberedIdentity();
+      if (remembered && remembered.email) {
+        setIdentifier(remembered.email);
+        setRememberMe(true);
+      }
     }
-  }, []);
+  }, [onNavigate, initialEmail]);
 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setOauthDiagnostic(null);
 
     const cleanInput = identifier.trim();
 
@@ -172,6 +268,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           onNavigate('change-password', userRole, {
             patientId: response.patientId || response.user.patient_id,
             tempToken: response.tempToken,
+            user: response.user,
           });
           return;
         }
@@ -198,6 +295,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
+      setOauthDiagnostic(response.diagnostic || null);
       setError(response.message || 'Authentication failed. Please verify your credentials.');
     } catch {
       setError('An unexpected error occurred while connecting to hospital authentication.');
@@ -232,14 +330,35 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         </div>
       )}
 
-      {error && (
-        <div
-          role="alert"
-          className="mb-5 p-3.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 animate-in fade-in duration-200 flex items-start gap-2.5"
-        >
-          <AlertCircle size={16} className="text-rose-400 shrink-0 mt-0.5" />
-          <div className="leading-relaxed">{error}</div>
-        </div>
+      {oauthDiagnostic ? (
+        <RegistrationErrorAlert
+          diagnostic={oauthDiagnostic}
+          fallbackMessage={error}
+          onSignIn={() => {
+            setOauthDiagnostic(null);
+            setError(null);
+          }}
+          onResetPassword={() =>
+            onNavigate('forgot-password', selectedRole, {
+              prefillEmail: identifier.trim(),
+            })
+          }
+          onRestartGoogleOAuth={handleGoogleSignIn}
+          onRetry={() => {
+            setOauthDiagnostic(null);
+            setError(null);
+          }}
+        />
+      ) : (
+        error && (
+          <div
+            role="alert"
+            className="mb-5 p-3.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 animate-in fade-in duration-200 flex items-start gap-2.5"
+          >
+            <AlertCircle size={16} className="text-rose-400 shrink-0 mt-0.5" />
+            <div className="leading-relaxed">{error}</div>
+          </div>
+        )
       )}
 
       {/* Google Authentication Button */}

@@ -51,6 +51,7 @@ import { getSupabaseBrowserClient } from '../services/supabaseClient';
 import { HospitalRole, AuthUser } from '../types/auth';
 import { AppointmentBookingWizard } from './AppointmentBookingWizard';
 import { PatientAiAssistant, PatientAiAssistantLauncher } from './chatbots/PatientAiAssistant';
+import { AiAppointmentAgentPage } from './AiAppointmentAgentPage';
 import { AiHospitalAssistantLogo } from './AiHospitalAssistantLogo';
 import { aiChatService } from '../services/aiChatService';
 
@@ -66,7 +67,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
   const [error, setError] = useState<string | null>(null);
 
   // Active navigation tab
-  const [activeTab, setActiveTab] = useState<'overview' | 'appointments' | 'encounters' | 'labs' | 'prescriptions' | 'feedback' | 'ai-assistant'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'appointments' | 'encounters' | 'labs' | 'prescriptions' | 'feedback' | 'ai-assistant' | 'ai-appointment-agent'>('overview');
 
   // AI Chatbot visibility & preference state
   const [chatbotEnabled, setChatbotEnabled] = useState<boolean>(() => aiChatService.isChatbotEnabled());
@@ -119,6 +120,10 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
 
   // Success toast for notifications
   const [successToast, setSuccessToast] = useState<string | null>(null);
+
+  const handleAiAppointmentAgentClick = () => {
+    setActiveTab('ai-appointment-agent');
+  };
 
   // Cancellation Modal State
   const [cancelModalAptId, setCancelModalAptId] = useState<string | null>(null);
@@ -505,7 +510,14 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
         )}
 
         {/* Loaded Dashboard Content */}
-        {dashboardData && (
+        {dashboardData && activeTab === 'ai-appointment-agent' && (
+          <AiAppointmentAgentPage
+            patientKey={dashboardData.patient?.patient_id || user?.patient_id || user?.id}
+            onBackToDashboard={() => setActiveTab('overview')}
+          />
+        )}
+
+        {dashboardData && activeTab !== 'ai-appointment-agent' && (
           <>
             {/* 1. Personalized Welcome Header Banner */}
             <div className="relative rounded-3xl p-6 sm:p-8 bg-gradient-to-r from-[#059669] via-[#0D9488] to-[#047857] text-white shadow-xl shadow-emerald-950/10 border border-emerald-700/20 overflow-hidden">
@@ -527,7 +539,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                 </div>
 
                 {/* CTAs */}
-                <div className="shrink-0 flex flex-col sm:flex-row gap-3">
+                <div className="shrink-0 flex flex-col sm:flex-row sm:flex-wrap gap-3">
                   <button
                     type="button"
                     onClick={() => setIsFeedbackModalOpen(true)}
@@ -544,6 +556,15 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                   >
                     <Plus size={18} className="text-[#059669]" />
                     <span>Book New Appointment</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAiAppointmentAgentClick}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl bg-white text-[#047857] hover:bg-[#ECFDF5] font-extrabold text-sm shadow-lg shadow-black/15 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <Sparkles size={18} className="text-[#059669]" />
+                    <span>AI Appointment Agent</span>
                   </button>
                 </div>
               </div>
@@ -1598,7 +1619,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
       )}
 
       {/* Floating Patient AI Assistant Launcher when browsing other patient tabs */}
-      {chatbotEnabled && activeTab !== 'ai-assistant' && (
+      {chatbotEnabled && activeTab !== 'ai-assistant' && activeTab !== 'ai-appointment-agent' && (
         <PatientAiAssistantLauncher
           user={user}
           onOpenBookingWizard={() => setIsBookingOpen(true)}

@@ -247,6 +247,7 @@ class PatientService {
       });
 
       if (res.status === 401) {
+        authService.handleSessionExpired();
         return {
           success: false,
           message: 'Your session has expired. Please sign in again.',

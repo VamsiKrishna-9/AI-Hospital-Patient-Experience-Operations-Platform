@@ -16,9 +16,11 @@ import {
   Mail,
   HeartPulse,
 } from 'lucide-react';
-import { HospitalRole, ScreenState, AuthUser } from '../types/auth';
+import { HospitalRole, ScreenState, AuthUser, RegistrationDiagnostic } from '../types/auth';
 import { authService } from '../services/authService';
 import { patientService } from '../services/patientService';
+import { supabase } from '../services/supabaseClient';
+import { RegistrationErrorAlert } from './RegistrationErrorAlert';
 import { isValidPhone, isValidDateOfBirth } from '../utils/validation';
 
 interface GoogleOnboardingScreenProps {
@@ -31,7 +33,12 @@ interface GoogleOnboardingScreenProps {
   onNavigate: (
     screen: ScreenState,
     role?: HospitalRole,
-    extra?: { user?: AuthUser; token?: string }
+    extra?: {
+      user?: AuthUser;
+      token?: string;
+      prefillEmail?: string;
+      onboardingData?: { authUser: any; token: string };
+    }
   ) => void;
 }
 
@@ -47,9 +54,26 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorDiagnostic, setErrorDiagnostic] = useState<RegistrationDiagnostic | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
-  const validate = (): boolean => {
+  const focusFirstErrorField = (errors: Record<string, string>) => {
+    const fieldToElementId: Record<string, string> = {
+      fullName: 'google-fullname',
+      phone: 'google-phone',
+      dateOfBirth: 'google-dob',
+      acceptTerms: 'google-accept-terms',
+    };
+    const firstKey = Object.keys(fieldToElementId).find((key) => Boolean(errors[key]));
+    if (!firstKey || typeof document === 'undefined') return;
+    const el = document.getElementById(fieldToElementId[firstKey]);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.focus({ preventScroll: true });
+    }
+  };
+
+  const validate = (): Record<string, string> => {
     const errs: Record<string, string> = {};
 
     if (!fullName.trim()) {
@@ -61,7 +85,7 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
     if (!phone.trim()) {
       errs.phone = 'Contact phone number is required.';
     } else if (!isValidPhone(phone)) {
-      errs.phone = 'Please provide a valid phone number (at least 7 digits).';
+      errs.phone = 'Please provide a valid phone number (7 to 15 digits).';
     }
 
     if (!dateOfBirth) {
@@ -78,56 +102,212 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
     }
 
     setFieldErrors(errs);
-    return Object.keys(errs).length === 0;
+    return errs;
+  };
+
+  const handleRestartGoogleOAuth = async () => {
+    try {
+      setIsLoading(true);
+      setError(null);
+      setErrorDiagnostic(null);
+      await authService.logout();
+      patientService.clearSession();
+
+      const oauthResult = await authService.startGoogleOAuth();
+      if (oauthResult.redirecting) {
+        return;
+      }
+      if (oauthResult.cancelled) {
+        setIsLoading(false);
+        return;
+      }
+      if (oauthResult.status === 'needs_profile' && oauthResult.authUser && oauthResult.accessToken) {
+        onNavigate('google-onboarding', 'patient', {
+          onboardingData: {
+            authUser: oauthResult.authUser,
+            token: oauthResult.accessToken,
+          },
+        });
+        setIsLoading(false);
+        return;
+      }
+      if (oauthResult.status === 'authenticated' && oauthResult.user && oauthResult.accessToken) {
+        const userRole = (oauthResult.role || oauthResult.user.role || 'patient') as HospitalRole;
+        authService.saveSession(
+          oauthResult.accessToken,
+          oauthResult.user,
+          oauthResult.refreshToken,
+          oauthResult.expiresAt
+        );
+        if (userRole === 'patient' && oauthResult.user.patient_id) {
+          patientService.setSession(
+            oauthResult.accessToken,
+            oauthResult.user.patient_id,
+            oauthResult.refreshToken,
+            oauthResult.expiresAt,
+            oauthResult.user
+          );
+        }
+        const targetScreen: ScreenState =
+          userRole === 'doctor'
+            ? 'doctor-dashboard'
+            : userRole === 'staff'
+            ? 'staff-dashboard'
+            : userRole === 'admin'
+            ? 'admin-dashboard'
+            : 'patient-dashboard';
+        onNavigate(targetScreen, userRole, {
+          user: oauthResult.user,
+          token: oauthResult.accessToken,
+        });
+        setIsLoading(false);
+        return;
+      }
+
+      const msg = oauthResult.error || 'Unable to restart Google sign-in.';
+      setError(msg);
+      setErrorDiagnostic(
+        oauthResult.diagnostic || {
+          code: 'OAUTH_RESTART_FAILED',
+          title: 'Could not refresh Google sign-in session',
+          reason: msg,
+          resolutionSteps: [
+            'Ensure cookies and site storage are enabled or return to the Sign In page to sign in again.',
+          ],
+          category: 'oauth_session',
+          suggestedActions: ['sign_in'],
+        }
+      );
+      setIsLoading(false);
+    } catch {
+      setIsLoading(false);
+      onNavigate('login');
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setErrorDiagnostic(null);
 
-    if (!validate()) {
+    const validationErrors = validate();
+    const errorEntries = Object.entries(validationErrors).filter(([, msg]) => Boolean(msg));
+    if (errorEntries.length > 0) {
+      const diag: RegistrationDiagnostic = {
+        code: 'CLIENT_VALIDATION_ERROR',
+        title:
+          errorEntries.length === 1
+            ? '1 onboarding field needs to be fixed'
+            : `${errorEntries.length} onboarding fields need to be fixed`,
+        reason:
+          errorEntries.length === 1
+            ? errorEntries[0][1]
+            : 'Please review the highlighted fields below before completing onboarding.',
+        resolutionSteps: errorEntries.map(([, msg]) => msg),
+        category: 'validation',
+        fieldErrors: validationErrors,
+      };
+      setErrorDiagnostic(diag);
+      setError(diag.reason);
+      focusFirstErrorField(validationErrors);
       return;
     }
 
     const effectiveToken = token || authService.getAuthToken();
     if (!effectiveToken) {
-      setError('Session token missing. Please sign in with Google again.');
+      const missingTokenDiag: RegistrationDiagnostic = {
+        code: 'OAUTH_SESSION_EXPIRED',
+        title: 'Google sign-in session is missing',
+        reason: 'Your Google verification token could not be found in this browser session.',
+        resolutionSteps: [
+          'Click "Sign In with Google Again" below to establish a fresh Google session.',
+        ],
+        category: 'oauth_session',
+        suggestedActions: ['restart_google_oauth'],
+      };
+      setErrorDiagnostic(missingTokenDiag);
+      setError(missingTokenDiag.reason);
       return;
     }
 
     try {
       setIsLoading(true);
 
-      const res = await fetch('/api/auth/oauth/complete-profile', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${effectiveToken}`,
-        },
-        body: JSON.stringify({
-          token: effectiveToken,
-          fullName: fullName.trim(),
-          phone: phone.trim(),
-          dateOfBirth,
-          requestedRole: 'patient', // Enforced patient role
-        }),
+      const result = await authService.completeGoogleProfile({
+        token: effectiveToken,
+        fullName: fullName.trim(),
+        phone: phone.trim(),
+        dateOfBirth,
       });
 
-      const data = await res.json().catch(() => ({}));
-
-      if (!res.ok || !data.success) {
-        setError(data.message || 'Failed to complete registration profile.');
+      if (!result.success || !result.user) {
+        const returnedFieldErrors = result.errors || result.diagnostic?.fieldErrors || {};
+        if (Object.keys(returnedFieldErrors).length > 0) {
+          setFieldErrors((prev) => ({ ...prev, ...returnedFieldErrors }));
+          focusFirstErrorField(returnedFieldErrors);
+        }
+        setErrorDiagnostic(result.diagnostic || null);
+        setError(result.message || 'Failed to complete registration profile.');
         setIsLoading(false);
         return;
       }
 
-      const user: AuthUser = data.user;
-      authService.saveSession(effectiveToken, user);
-      patientService.setSession(effectiveToken, user.patient_id || 'P1001', undefined, undefined, user);
+      const user: AuthUser = result.user;
+      const targetRole: HospitalRole = (result.role || user?.role || 'patient') as HospitalRole;
 
-      // Navigate to patient dashboard
-      onNavigate('patient-dashboard', 'patient', { user });
+      const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      const refreshToken = sessionData?.session?.refresh_token || authService.getRefreshToken() || undefined;
+      const expiresAt = sessionData?.session?.expires_at || undefined;
+
+      authService.saveSession(effectiveToken, user, refreshToken, expiresAt);
+      if (targetRole === 'patient') {
+        if (!user?.patient_id) {
+          const idDiag: RegistrationDiagnostic = {
+            code: 'PATIENT_ID_MISSING',
+            title: 'Patient ID could not be assigned',
+            reason:
+              'Your Google account was verified, but the server did not return a MediAI Patient ID.',
+            resolutionSteps: [
+              'Click "Dismiss & Retry" to re-sync your profile.',
+              'If this continues, expand "Admin & Setup Details" below.',
+            ],
+            category: 'database',
+            suggestedActions: ['retry'],
+            adminDetails: {
+              summary: 'POST /api/auth/oauth/complete-profile returned success without user.patient_id.',
+              technicalCode: 'MISSING_PATIENT_ID',
+              checklist: [
+                'Verify allocate_hospital_id / silver_patients sequences in PostgreSQL.',
+              ],
+            },
+          };
+          setErrorDiagnostic(idDiag);
+          setError(idDiag.reason);
+          setIsLoading(false);
+          return;
+        }
+        patientService.setSession(effectiveToken, user.patient_id, refreshToken, expiresAt, user);
+      }
+
+      const targetScreen: ScreenState =
+        targetRole === 'doctor'
+          ? 'doctor-dashboard'
+          : targetRole === 'staff'
+          ? 'staff-dashboard'
+          : targetRole === 'admin'
+          ? 'admin-dashboard'
+          : 'patient-dashboard';
+
+      onNavigate(targetScreen, targetRole, { user });
     } catch (err: any) {
+      setErrorDiagnostic({
+        code: 'NETWORK_UNREACHABLE',
+        title: 'Cannot reach the MediAI server',
+        reason: err?.message || 'An unexpected network error occurred while saving your profile.',
+        resolutionSteps: ['Check your internet connection and try submitting again.'],
+        category: 'network',
+        suggestedActions: ['retry'],
+      });
       setError(err?.message || 'An unexpected network error occurred.');
       setIsLoading(false);
     }
@@ -185,18 +365,31 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
         </div>
       </div>
 
-      {error && (
-        <div className="mb-5 p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start gap-2.5 text-rose-300 text-xs sm:text-sm">
-          <AlertCircle size={16} className="flex-shrink-0 mt-0.5 text-rose-400" />
-          <span>{error}</span>
-        </div>
-      )}
+      <RegistrationErrorAlert
+        diagnostic={errorDiagnostic}
+        fallbackMessage={error}
+        onSignIn={() =>
+          onNavigate('login', 'patient', {
+            prefillEmail: (authUser?.email || '').trim().toLowerCase(),
+          })
+        }
+        onResetPassword={() =>
+          onNavigate('forgot-password', 'patient', {
+            prefillEmail: (authUser?.email || '').trim().toLowerCase(),
+          })
+        }
+        onRestartGoogleOAuth={handleRestartGoogleOAuth}
+        onRetry={() => {
+          setErrorDiagnostic(null);
+          setError(null);
+        }}
+      />
 
       <form onSubmit={handleSubmit} className="space-y-4" noValidate>
         {/* Full Name */}
         <div>
           <label htmlFor="google-fullname" className="block text-xs font-medium text-slate-300 mb-1.5">
-            Full Legal Name
+            Full Legal Name <span className="text-teal-400">*</span>
           </label>
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
@@ -212,18 +405,23 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
               }}
               disabled={isLoading}
               placeholder="e.g. Eleanor Vance"
-              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/40"
+              className={`w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border ${
+                fieldErrors.fullName ? 'border-rose-500' : 'border-slate-800'
+              } text-white placeholder-slate-500 text-sm focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/40`}
             />
           </div>
           {fieldErrors.fullName && (
-            <p className="text-xs text-rose-400 mt-1">{fieldErrors.fullName}</p>
+            <p className="text-xs text-rose-400 mt-1 flex items-center gap-1">
+              <AlertCircle size={12} />
+              <span>{fieldErrors.fullName}</span>
+            </p>
           )}
         </div>
 
         {/* Contact Phone */}
         <div>
           <label htmlFor="google-phone" className="block text-xs font-medium text-slate-300 mb-1.5">
-            Contact Phone Number
+            Contact Phone Number <span className="text-teal-400">*</span>
           </label>
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
@@ -239,18 +437,23 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
               }}
               disabled={isLoading}
               placeholder="+1 (555) 234-5678"
-              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/40 font-mono"
+              className={`w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border ${
+                fieldErrors.phone ? 'border-rose-500' : 'border-slate-800'
+              } text-white placeholder-slate-500 text-sm focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/40 font-mono`}
             />
           </div>
           {fieldErrors.phone && (
-            <p className="text-xs text-rose-400 mt-1">{fieldErrors.phone}</p>
+            <p className="text-xs text-rose-400 mt-1 flex items-center gap-1">
+              <AlertCircle size={12} />
+              <span>{fieldErrors.phone}</span>
+            </p>
           )}
         </div>
 
         {/* Date of Birth */}
         <div>
           <label htmlFor="google-dob" className="block text-xs font-medium text-slate-300 mb-1.5">
-            Date of Birth
+            Date of Birth <span className="text-teal-400">*</span>
           </label>
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
@@ -259,17 +462,23 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
             <input
               id="google-dob"
               type="date"
+              max={new Date().toISOString().split('T')[0]}
               value={dateOfBirth}
               onChange={(e) => {
                 setDateOfBirth(e.target.value);
                 if (fieldErrors.dateOfBirth) setFieldErrors((prev) => ({ ...prev, dateOfBirth: '' }));
               }}
               disabled={isLoading}
-              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/40"
+              className={`w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border ${
+                fieldErrors.dateOfBirth ? 'border-rose-500' : 'border-slate-800'
+              } text-white placeholder-slate-500 text-sm focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/40`}
             />
           </div>
           {fieldErrors.dateOfBirth && (
-            <p className="text-xs text-rose-400 mt-1">{fieldErrors.dateOfBirth}</p>
+            <p className="text-xs text-rose-400 mt-1 flex items-center gap-1">
+              <AlertCircle size={12} />
+              <span>{fieldErrors.dateOfBirth}</span>
+            </p>
           )}
         </div>
 
@@ -277,6 +486,7 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
         <div className="pt-2">
           <label className="flex items-start gap-2.5 text-xs text-slate-400 cursor-pointer select-none">
             <input
+              id="google-accept-terms"
               type="checkbox"
               checked={acceptTerms}
               onChange={(e) => {
@@ -316,6 +526,19 @@ export const GoogleOnboardingScreen: React.FC<GoogleOnboardingScreenProps> = ({
                 />
               </>
             )}
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={async () => {
+              await authService.logout();
+              patientService.clearSession();
+              onNavigate('login');
+            }}
+            className="w-full mt-3 py-2 text-xs text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+          >
+            Cancel and sign in with a different account
           </button>
         </div>
       </form>
