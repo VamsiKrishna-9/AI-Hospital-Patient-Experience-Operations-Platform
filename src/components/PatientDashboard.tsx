@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Calendar,
   Clock,
@@ -51,6 +51,7 @@ import { getSupabaseBrowserClient } from '../services/supabaseClient';
 import { HospitalRole, AuthUser } from '../types/auth';
 import { AppointmentBookingWizard } from './AppointmentBookingWizard';
 import { PatientAiAssistant, PatientAiAssistantLauncher } from './chatbots/PatientAiAssistant';
+import { AiAppointmentAgentPage } from './AiAppointmentAgentPage';
 import { AiHospitalAssistantLogo } from './AiHospitalAssistantLogo';
 import { aiChatService } from '../services/aiChatService';
 
@@ -63,10 +64,11 @@ interface PatientDashboardProps {
 export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogout, onRoleSwitch }) => {
   const [dashboardData, setDashboardData] = useState<PatientDashboardData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Active navigation tab
-  const [activeTab, setActiveTab] = useState<'overview' | 'appointments' | 'encounters' | 'labs' | 'prescriptions' | 'feedback' | 'ai-assistant'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'appointments' | 'encounters' | 'labs' | 'prescriptions' | 'feedback' | 'ai-assistant' | 'ai-appointment-agent'>('overview');
 
   // AI Chatbot visibility & preference state
   const [chatbotEnabled, setChatbotEnabled] = useState<boolean>(() => aiChatService.isChatbotEnabled());
@@ -120,6 +122,10 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
   // Success toast for notifications
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
+  const handleAiAppointmentAgentClick = () => {
+    setActiveTab('ai-appointment-agent');
+  };
+
   // Cancellation Modal State
   const [cancelModalAptId, setCancelModalAptId] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
@@ -157,45 +163,220 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
   };
 
 
-  const mergeNotificationsDeduplicated = (
-    incoming: NotificationItem[],
-    existing: NotificationItem[]
-  ): NotificationItem[] => {
-    const byId = new Map<string, NotificationItem>();
-    for (const item of incoming) {
-      if (item && item.id) byId.set(item.id, item);
+  const isMountedRef = useRef(true);
+  const inFlightFetchRef = useRef(false);
+  const pendingRefetchRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+  const hasLoadedInitialNotificationsRef = useRef(false);
+  const seenNotificationKeysRef = useRef<Set<string>>(new Set());
+  const toastTimerRef = useRef<number | null>(null);
+  const realtimeDebounceRef = useRef<number | null>(null);
+  const feedbackDoctorIdRef = useRef(feedbackDoctorId);
+  feedbackDoctorIdRef.current = feedbackDoctorId;
+
+  const activePatientScopeId =
+    dashboardData?.patient?.patient_id || user?.patient_id || user?.id || '';
+
+  const readLocalNotifIdsKey = (scopeId: string) => `mediai_read_notifs_${scopeId}`;
+
+  const getLocallyReadKeys = (scopeId: string): Set<string> => {
+    if (!scopeId) return new Set();
+    try {
+      const raw = localStorage.getItem(readLocalNotifIdsKey(scopeId));
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.filter((x) => typeof x === 'string')) : new Set();
+    } catch {
+      return new Set();
     }
-    for (const item of existing) {
-      if (item && item.id && !byId.has(item.id)) {
-        byId.set(item.id, item);
-      }
-    }
-    return Array.from(byId.values());
   };
 
-  const fetchDashboard = async () => {
-    setIsLoading(true);
-    setError(null);
-    const res = await patientService.getDashboardData();
-    if (res.success && res.data) {
-      setDashboardData(res.data);
-      setNotifications((prev) =>
-        mergeNotificationsDeduplicated(res.data?.notifications || [], prev)
-      );
-      if (res.data.completedEncounters.length > 0 && !feedbackDoctorId) {
-        setFeedbackDoctorId(res.data.completedEncounters[0].doctor_id);
-      }
-    } else {
-      setError(res.message || 'Failed to load patient records.');
+  const persistLocallyReadKeys = (scopeId: string, keys: Set<string>) => {
+    if (!scopeId) return;
+    try {
+      localStorage.setItem(readLocalNotifIdsKey(scopeId), JSON.stringify(Array.from(keys).slice(-200)));
+    } catch {
+      // Ignore storage errors
     }
-    setIsLoading(false);
   };
 
-  useEffect(() => {
-    fetchDashboard();
+  const showToastMessage = useCallback((message: string, durationMs = 6000) => {
+    if (!isMountedRef.current) return;
+    setSuccessToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      if (isMountedRef.current) {
+        setSuccessToast(null);
+      }
+      toastTimerRef.current = null;
+    }, durationMs);
   }, []);
 
-  // Optional Supabase Realtime listener for live appointment updates (fallback is direct fetchDashboard)
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (realtimeDebounceRef.current !== null) {
+        window.clearTimeout(realtimeDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const mergeNotificationsDeduplicated = (
+    incoming: NotificationItem[],
+    existing: NotificationItem[],
+    scopeId: string
+  ): NotificationItem[] => {
+    const locallyRead = getLocallyReadKeys(scopeId);
+    const existingReadByKey = new Map<string, boolean>();
+    for (const item of existing) {
+      const key = item?.event_key || item?.id;
+      if (key && item.read) {
+        existingReadByKey.set(key, true);
+      }
+    }
+
+    const byKey = new Map<string, NotificationItem>();
+    for (const item of incoming) {
+      const key = item?.event_key || item?.id;
+      if (!key) continue;
+      byKey.set(key, {
+        ...item,
+        read: Boolean(item.read || existingReadByKey.get(key) || locallyRead.has(key)),
+      });
+    }
+    for (const item of existing) {
+      const key = item?.event_key || item?.id;
+      if (key && !byKey.has(key)) {
+        byKey.set(key, item);
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => {
+      const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
+      if (aTime && bTime && aTime !== bTime) return bTime - aTime;
+      return 0;
+    });
+  };
+
+  const fetchDashboard = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
+    if (inFlightFetchRef.current) {
+      pendingRefetchRef.current = true;
+      return;
+    }
+
+    inFlightFetchRef.current = true;
+    lastFetchAtRef.current = Date.now();
+    if (silent) {
+      setIsRefreshing(true);
+    } else {
+      setIsLoading(true);
+      setError(null);
+    }
+
+    try {
+      const res = await patientService.getDashboardData();
+      if (!isMountedRef.current) return;
+
+      if (res.success && res.data) {
+        const resolvedScopeId = res.data.patient?.patient_id || user?.patient_id || user?.id || '';
+        const incomingNotifs = res.data.notifications || [];
+
+        // Detect newly confirmed DB appointment notifications (skip initial load, never duplicate)
+        if (hasLoadedInitialNotificationsRef.current) {
+          const newNotif = incomingNotifs.find((n) => {
+            const key = n.event_key || n.id;
+            return key && n.type === 'appointment' && !seenNotificationKeysRef.current.has(key);
+          });
+          if (newNotif) {
+            showToastMessage(`${newNotif.title}: ${newNotif.message}`, 6500);
+          }
+        }
+        for (const n of incomingNotifs) {
+          const key = n.event_key || n.id;
+          if (key) seenNotificationKeysRef.current.add(key);
+        }
+        hasLoadedInitialNotificationsRef.current = true;
+
+        setError(null);
+        setDashboardData(res.data);
+        setNotifications((prev) =>
+          mergeNotificationsDeduplicated(incomingNotifs, prev, resolvedScopeId)
+        );
+        if (res.data.completedEncounters.length > 0 && !feedbackDoctorIdRef.current) {
+          setFeedbackDoctorId(res.data.completedEncounters[0].doctor_id);
+        }
+      } else if (!silent) {
+        setError(res.message || 'Failed to load patient records.');
+      } else {
+        setError(res.message || 'Unable to refresh appointment records.');
+      }
+    } catch {
+      if (!isMountedRef.current) return;
+      if (!silent) {
+        setError('Unable to load patient records. Please check your connection and try again.');
+      }
+    } finally {
+      inFlightFetchRef.current = false;
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+      if (pendingRefetchRef.current && isMountedRef.current) {
+        pendingRefetchRef.current = false;
+        void fetchDashboardRef.current({ silent: true });
+      }
+    }
+  }, [showToastMessage, user?.id, user?.patient_id]);
+
+  const fetchDashboardRef = useRef(fetchDashboard);
+  fetchDashboardRef.current = fetchDashboard;
+
+  // Initial load
+  useEffect(() => {
+    void fetchDashboard({ silent: false });
+  }, [fetchDashboard]);
+
+  // Automatic 30-second background polling while dashboard is open + tab return/focus refresh
+  useEffect(() => {
+    const POLL_INTERVAL_MS = 30000;
+    const FOCUS_THROTTLE_MS = 2000;
+
+    const triggerSilentRefresh = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastFetchAtRef.current < FOCUS_THROTTLE_MS) return;
+      void fetchDashboardRef.current({ silent: true });
+    };
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchDashboardRef.current({ silent: true });
+      }
+    }, POLL_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSilentRefresh();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', triggerSilentRefresh);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', triggerSilentRefresh);
+    };
+  }, []);
+
+  // Supabase Realtime subscriptions for authenticated patient's appointment INSERT/UPDATE and notifications
   useEffect(() => {
     const activePatientId = dashboardData?.patient?.patient_id || user?.patient_id;
     if (!activePatientId) return;
@@ -203,35 +384,82 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
     let activeChannel: any = null;
     let cancelled = false;
 
+    const scheduleRealtimeRefresh = () => {
+      if (realtimeDebounceRef.current !== null) {
+        window.clearTimeout(realtimeDebounceRef.current);
+      }
+      realtimeDebounceRef.current = window.setTimeout(() => {
+        realtimeDebounceRef.current = null;
+        if (!cancelled && isMountedRef.current) {
+          void fetchDashboardRef.current({ silent: true });
+        }
+      }, 250);
+    };
+
     getSupabaseBrowserClient().then((sb) => {
       if (!sb || cancelled) return;
       try {
         activeChannel = sb
-          .channel(`patient-appointments-${activePatientId}`)
+          .channel(`patient-sync-${activePatientId}`)
           .on(
             'postgres_changes',
             {
-              event: '*',
+              event: 'INSERT',
               schema: 'public',
               table: 'silver_appointments',
               filter: `patient_id=eq.${activePatientId}`,
             },
             () => {
-              fetchDashboard();
+              scheduleRealtimeRefresh();
             }
           )
-          .subscribe();
+          .on(
+            'postgres_changes',
+            {
+              event: 'UPDATE',
+              schema: 'public',
+              table: 'silver_appointments',
+              filter: `patient_id=eq.${activePatientId}`,
+            },
+            () => {
+              scheduleRealtimeRefresh();
+            }
+          )
+          .on(
+            'postgres_changes',
+            {
+              event: 'INSERT',
+              schema: 'public',
+              table: 'patient_notifications',
+              filter: `patient_id=eq.${activePatientId}`,
+            },
+            () => {
+              scheduleRealtimeRefresh();
+            }
+          )
+          .subscribe((status: string) => {
+            if (status === 'SUBSCRIBED') {
+              console.info('[MediAI][Realtime] Subscribed to patient appointments & notifications');
+            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+              console.warn('[MediAI][Realtime] Subscription unavailable, using 30s polling fallback:', status);
+            }
+          });
       } catch {
-        // Non-fatal: direct post-booking refresh remains active
+        // Non-fatal: 30s polling, tab-focus, and post-booking refresh remain active
       }
     });
 
     return () => {
       cancelled = true;
+      if (realtimeDebounceRef.current !== null) {
+        window.clearTimeout(realtimeDebounceRef.current);
+        realtimeDebounceRef.current = null;
+      }
       if (activeChannel) {
+        const channelToRemove = activeChannel;
         getSupabaseBrowserClient().then((sb) => {
-          if (sb && activeChannel) {
-            sb.removeChannel(activeChannel).catch?.(() => {});
+          if (sb && channelToRemove) {
+            sb.removeChannel(channelToRemove).catch?.(() => {});
           }
         });
       }
@@ -239,10 +467,37 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
   }, [dashboardData?.patient?.patient_id, user?.patient_id]);
 
   const handleBookingSuccess = (newApt: AppointmentRecord) => {
-    setSuccessToast(`Appointment with ${newApt.doctor_name} on ${newApt.appointment_date} confirmed!`);
-    fetchDashboard();
-    setTimeout(() => setSuccessToast(null), 6000);
+    const cleanTime = String(newApt.appointment_time || '').slice(0, 5);
+    showToastMessage(
+      `Appointment confirmed with ${newApt.doctor_name} on ${newApt.appointment_date}${cleanTime ? ` at ${cleanTime}` : ''} (ID: ${newApt.appointment_id}).`,
+      6500
+    );
+    void fetchDashboard({ silent: true });
   };
+
+  const handleAiAppointmentBooked = useCallback(
+    (booked: Record<string, unknown>) => {
+      const aptId = typeof booked.appointment_id === 'string' ? booked.appointment_id : '';
+      const doctorName =
+        typeof booked.doctor_name === 'string' ? booked.doctor_name : 'your doctor';
+      const dateStr = typeof booked.appointment_date === 'string' ? booked.appointment_date : '';
+      const timeStr =
+        typeof booked.appointment_time === 'string' ? booked.appointment_time.slice(0, 5) : '';
+      const statusNorm = String(booked.status || 'scheduled').trim().toLowerCase();
+      const dedupeKey = aptId ? `apt:${aptId}:status:${statusNorm}:${dateStr}_${timeStr}` : '';
+
+      if (dedupeKey && !seenNotificationKeysRef.current.has(dedupeKey)) {
+        seenNotificationKeysRef.current.add(dedupeKey);
+        showToastMessage(
+          `Appointment booked with ${doctorName}${dateStr ? ` on ${dateStr}` : ''}${timeStr ? ` at ${timeStr}` : ''}${aptId ? ` (ID: ${aptId})` : ''}.`,
+          6500
+        );
+      }
+
+      void fetchDashboardRef.current({ silent: true });
+    },
+    [showToastMessage]
+  );
 
   const handleCancelAppointment = async (appointmentId: string) => {
     console.log('[PatientDashboard] Cancel Appointment clicked for ID:', appointmentId);
@@ -314,7 +569,16 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
   const unreadNotifsCount = notifications.filter((n) => !n.read).length;
 
   const markAllNotifsRead = () => {
+    const idsToPersist = notifications.filter((n) => !n.read).map((n) => n.id);
+    const readKeys = getLocallyReadKeys(activePatientScopeId);
+    for (const n of notifications) {
+      readKeys.add(n.event_key || n.id);
+    }
+    persistLocallyReadKeys(activePatientScopeId, readKeys);
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    if (idsToPersist.length > 0) {
+      void patientService.markNotificationsRead(idsToPersist);
+    }
   };
 
   return (
@@ -375,18 +639,36 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                     ) : (
                       notifications.map((n) => (
                         <div
-                          key={n.id}
+                          key={n.event_key || n.id}
                           className={`p-3 rounded-xl border transition-all ${
                             n.read
                               ? 'bg-white border-[#DCE5EC] text-[#526581]'
                               : 'bg-[#ECFDF5] border-emerald-200 text-[#172B4D]'
                           }`}
                         >
-                          <div className="flex items-center justify-between mb-1">
+                          <div className="flex items-center justify-between gap-2 mb-1">
                             <span className="font-bold text-xs text-[#172B4D]">{n.title}</span>
-                            <span className="text-[10px] text-[#64748B]">{n.timestamp}</span>
+                            <span className="text-[10px] text-[#64748B] shrink-0">{n.timestamp}</span>
                           </div>
                           <p className="text-xs text-[#334155] leading-relaxed font-normal">{n.message}</p>
+                          {(n.doctor_name || n.appointment_date) && (
+                            <div className="mt-2 pt-1.5 border-t border-slate-200/70 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#526581]">
+                              {n.doctor_name && (
+                                <span className="font-semibold text-[#172B4D]">{n.doctor_name}</span>
+                              )}
+                              {n.appointment_date && (
+                                <span>
+                                  {n.appointment_date}
+                                  {n.appointment_time ? ` • ${n.appointment_time.slice(0, 5)}` : ''}
+                                </span>
+                              )}
+                              {n.status && (
+                                <span className="px-1.5 py-0.5 rounded bg-white/80 border border-slate-200 text-[10px] font-bold">
+                                  {n.status}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       ))
                     )}
@@ -480,7 +762,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
               )}
               <button
                 type="button"
-                onClick={fetchDashboard}
+                onClick={() => void fetchDashboard({ silent: false })}
                 className="px-3.5 py-1.5 rounded-xl bg-white border border-rose-300 font-bold text-rose-700 hover:bg-rose-100 transition-colors shadow-xs cursor-pointer"
               >
                 Retry
@@ -505,7 +787,18 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
         )}
 
         {/* Loaded Dashboard Content */}
-        {dashboardData && (
+        {dashboardData && activeTab === 'ai-appointment-agent' && (
+          <AiAppointmentAgentPage
+            patientKey={dashboardData.patient?.patient_id || user?.patient_id || user?.id}
+            onBackToDashboard={() => {
+              setActiveTab('overview');
+              void fetchDashboard({ silent: true });
+            }}
+            onAppointmentBooked={handleAiAppointmentBooked}
+          />
+        )}
+
+        {dashboardData && activeTab !== 'ai-appointment-agent' && (
           <>
             {/* 1. Personalized Welcome Header Banner */}
             <div className="relative rounded-3xl p-6 sm:p-8 bg-gradient-to-r from-[#059669] via-[#0D9488] to-[#047857] text-white shadow-xl shadow-emerald-950/10 border border-emerald-700/20 overflow-hidden">
@@ -527,7 +820,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                 </div>
 
                 {/* CTAs */}
-                <div className="shrink-0 flex flex-col sm:flex-row gap-3">
+                <div className="shrink-0 flex flex-col sm:flex-row sm:flex-wrap gap-3">
                   <button
                     type="button"
                     onClick={() => setIsFeedbackModalOpen(true)}
@@ -544,6 +837,15 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                   >
                     <Plus size={18} className="text-[#059669]" />
                     <span>Book New Appointment</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAiAppointmentAgentClick}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl bg-white text-[#047857] hover:bg-[#ECFDF5] font-extrabold text-sm shadow-lg shadow-black/15 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <Sparkles size={18} className="text-[#059669]" />
+                    <span>AI Appointment Agent</span>
                   </button>
                 </div>
               </div>
@@ -698,6 +1000,16 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      onClick={() => void fetchDashboard({ silent: true })}
+                      disabled={isRefreshing}
+                      title="Refresh appointments"
+                      aria-label="Refresh appointments"
+                      className="inline-flex items-center justify-center p-2 rounded-xl bg-white text-[#526581] border border-[#DCE5EC] hover:bg-[#ECFDF5] hover:text-[#047857] hover:border-emerald-300 transition-all shadow-xs cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw size={14} className={isRefreshing ? 'animate-spin text-[#059669]' : ''} />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setIsBookingOpen(true)}
                       className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white text-[#047857] border border-[#DCE5EC] hover:bg-[#ECFDF5] hover:border-emerald-300 text-xs font-bold transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#059669]"
                     >
@@ -774,11 +1086,11 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                             </div>
                             <div className="flex items-center gap-2 text-[#334155]">
                               <Clock size={14} className="text-[#0D9488] shrink-0" />
-                              <span className="font-semibold">{apt.appointment_time}</span>
+                              <span className="font-semibold">{String(apt.appointment_time || '').slice(0, 5)}</span>
                             </div>
                             <div className="col-span-2 flex items-center gap-2 text-[#526581] pt-1 border-t border-[#DCE5EC]">
                               <Building2 size={14} className="text-[#526581] shrink-0" />
-                              <span className="truncate">{apt.branch_name || apt.department_name || 'Hospital Medical Pavilion'}</span>
+                              <span className="truncate">{apt.hospital_branch || apt.branch_name || apt.department_name || 'Main Campus'}</span>
                             </div>
                           </div>
 
@@ -814,6 +1126,54 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                     })}
                   </div>
                 )}
+
+                {activeTab === 'appointments' && (() => {
+                  const upcomingIds = new Set(dashboardData.upcomingAppointments.map((u) => u.appointment_id));
+                  const recentUpdates = (dashboardData.allAppointments || [])
+                    .filter((a) => !upcomingIds.has(a.appointment_id))
+                    .slice(0, 6);
+                  if (recentUpdates.length === 0) return null;
+                  return (
+                    <div className="pt-4 space-y-3">
+                      <h3 className="text-sm font-bold text-[#172B4D]">
+                        Recent Status Updates & Past Appointments
+                      </h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {recentUpdates.map((apt) => {
+                          const statusLower = (apt.status || '').trim().toLowerCase();
+                          return (
+                            <div
+                              key={apt.appointment_id}
+                              className="p-4 rounded-2xl bg-white border border-[#DCE5EC] shadow-xs flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="font-bold text-xs text-[#172B4D] truncate">{apt.doctor_name}</div>
+                                <div className="text-[11px] text-[#526581] truncate">
+                                  {apt.specialty || apt.specialization || 'General Practice'}
+                                </div>
+                                <div className="text-[11px] text-[#526581]">
+                                  {apt.appointment_date} • {String(apt.appointment_time || '').slice(0, 5)} •{' '}
+                                  <span className="font-mono text-[10px]">ID: {apt.appointment_id}</span>
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                                  statusLower === 'cancelled'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : statusLower === 'completed'
+                                    ? 'bg-slate-100 text-slate-700 border-slate-200'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200'
+                                }`}
+                              >
+                                {apt.status}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1598,7 +1958,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
       )}
 
       {/* Floating Patient AI Assistant Launcher when browsing other patient tabs */}
-      {chatbotEnabled && activeTab !== 'ai-assistant' && (
+      {chatbotEnabled && activeTab !== 'ai-assistant' && activeTab !== 'ai-appointment-agent' && (
         <PatientAiAssistantLauncher
           user={user}
           onOpenBookingWizard={() => setIsBookingOpen(true)}

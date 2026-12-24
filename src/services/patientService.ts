@@ -247,6 +247,7 @@ class PatientService {
       });
 
       if (res.status === 401) {
+        authService.handleSessionExpired();
         return {
           success: false,
           message: 'Your session has expired. Please sign in again.',
@@ -517,6 +518,19 @@ class PatientService {
         success: false,
         message: 'Network error submitting feedback.',
       };
+    }
+  }
+
+  public async markNotificationsRead(ids?: string[]): Promise<boolean> {
+    try {
+      const res = await this.authenticatedFetch('/api/patient/notifications/read', {
+        method: 'POST',
+        body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      return Boolean(res.ok && data?.success);
+    } catch {
+      return false;
     }
   }
 }

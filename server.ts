@@ -75,6 +75,7 @@ import {
 } from './src/server/authSecurity';
 import {
   getSupabaseConfig,
+  getPublicSupabaseConfig,
   getSupabaseAdmin,
   getSupabaseAnon,
   getSupabaseUserClient,
@@ -88,6 +89,14 @@ import {
   validateAppointmentTimeSlot,
   validateHospitalBranch,
 } from './src/server/bookingValidation';
+import { attachAppointmentLiveVoiceServer } from './src/server/liveAppointmentVoice';
+import { verifySupabaseUserAndPatient } from './src/server/appointmentAgentTools';
+import { runAppointmentAgentTextTurn } from './src/server/appointmentAgentText';
+import {
+  loadPatientNotifications,
+  markPatientNotificationsRead,
+  upsertAppointmentNotification,
+} from './src/server/appointmentNotifications';
 
 // Load local .env only for variables that are missing or empty in the host environment.
 // Never overwrite non-empty server/hosting secrets (e.g., AI Studio / Cloud Run env vars).
@@ -527,15 +536,14 @@ function requireStaffRole(req: Request, res: Response, next: NextFunction) {
 // API ROUTES
 // ============================================================================
 
-// Public Supabase Configuration Endpoint (Returns only public url and anon key safely)
+// Public Supabase Configuration Endpoint (Returns only validated public url and anon key safely)
 app.get('/api/config', (_req: Request, res: Response) => {
-  const supabaseUrl = process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || null;
-  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY?.trim() || process.env.VITE_SUPABASE_ANON_KEY?.trim() || null;
-  
+  const publicConfig = getPublicSupabaseConfig();
+
   return res.json({
-    success: Boolean(supabaseUrl && supabaseAnonKey),
-    supabaseUrl,
-    supabaseAnonKey,
+    success: publicConfig.configured,
+    supabaseUrl: publicConfig.supabaseUrl,
+    supabaseAnonKey: publicConfig.supabaseAnonKey,
   });
 });
 
@@ -1136,150 +1144,45 @@ app.post('/api/auth/common-login', async (req: Request, res: Response) => {
     });
   }
 
-  if (!isDatabaseConnected) {
-    let acc = REGISTERED_ACCOUNTS.get(rawInput.toLowerCase()) ||
-              REGISTERED_ACCOUNTS.get(rawInput.toUpperCase()) ||
-              REGISTERED_ACCOUNTS.get(rawInput);
-    if (!acc) {
-      for (const a of REGISTERED_ACCOUNTS.values()) {
-        if (a.email?.toLowerCase() === rawInput.toLowerCase() ||
-            a.patient_id?.toUpperCase() === rawInput.toUpperCase() ||
-            a.doctor_id?.toUpperCase() === rawInput.toUpperCase() ||
-            a.staff_id?.toUpperCase() === rawInput.toUpperCase()) {
-          acc = a;
-          break;
-        }
-      }
-    }
-
-    if (acc) {
-      const demoToken = `mediai_login_preview_${Buffer.from(JSON.stringify({
-        email: acc.email,
-        role: acc.role,
-        patient_id: acc.patient_id,
-        name: acc.fullName,
-        exp: Math.floor(Date.now() / 1000) + 86400 * 7,
-      })).toString('base64')}`;
-
-      return res.json({
-        success: true,
-        isDemoMode: true,
-        role: acc.role,
-        token: demoToken,
-        refreshToken: `refresh_${Date.now()}`,
-        expiresAt: Math.floor(Date.now() / 1000) + 86400 * 7,
-        expiresIn: 86400 * 7,
-        mustChangePassword: false,
-        patientId: acc.patient_id,
-        doctorId: acc.doctor_id,
-        staffId: acc.staff_id,
-        patient: {
-          patient_id: acc.patient_id || 'P1001',
-          name: acc.fullName || 'Hospital User',
-          first_name: (acc.fullName || '').split(' ')[0] || 'Hospital',
-          last_name: (acc.fullName || '').split(' ').slice(1).join(' ') || 'User',
-          email: acc.email,
-          phone: acc.phone || '+1 (555) 234-8000',
-          phone_number: acc.phone || '+1 (555) 234-8000',
-          date_of_birth: acc.date_of_birth || '1990-01-01',
-          gender: 'Not specified',
-          city: 'Metro Medical District',
-        },
-        user: {
-          id: acc.id,
-          email: acc.email,
-          role: acc.role,
-          name: acc.fullName,
-          patient_id: acc.patient_id,
-          doctor_id: acc.doctor_id,
-          staff_id: acc.staff_id,
-          specialty: acc.specialty,
-          department: acc.department,
-          is_active: true,
-          status: 'active',
-        },
-        message: `Authenticated successfully as ${acc.role}.`,
-      });
-    }
-
-    return res.status(401).json({
-      success: false,
-      message: 'Invalid credentials. User account not found in hospital registry. Please register or check your login details.',
-    });
-  }
-
+  const supabaseCfg = getSupabaseConfig();
   const adminClient = getSupabaseAdmin();
-  const anonClient = getSupabaseAnon() || adminClient;
+  const anonClient = getSupabaseAnon();
 
-  if (!adminClient || !anonClient) {
-    let acc = REGISTERED_ACCOUNTS.get(rawInput.toLowerCase()) ||
-              REGISTERED_ACCOUNTS.get(rawInput.toUpperCase()) ||
-              REGISTERED_ACCOUNTS.get(rawInput);
-    if (!acc) {
-      for (const a of REGISTERED_ACCOUNTS.values()) {
-        if (a.email?.toLowerCase() === rawInput.toLowerCase() ||
-            a.patient_id?.toUpperCase() === rawInput.toUpperCase() ||
-            a.doctor_id?.toUpperCase() === rawInput.toUpperCase() ||
-            a.staff_id?.toUpperCase() === rawInput.toUpperCase()) {
-          acc = a;
-          break;
-        }
-      }
-    }
+  if (!isDatabaseConnected || !adminClient || !anonClient) {
+    const missingEnvVars: string[] = [];
+    if (!supabaseCfg.supabaseUrl) missingEnvVars.push('SUPABASE_URL');
+    if (!supabaseCfg.hasAnonKey) missingEnvVars.push('SUPABASE_ANON_KEY');
+    if (!supabaseCfg.hasServiceRoleKey) missingEnvVars.push('SUPABASE_SERVICE_ROLE_KEY');
 
-    if (acc) {
-      const demoToken = `mediai_login_preview_${Buffer.from(JSON.stringify({
-        email: acc.email,
-        role: acc.role,
-        patient_id: acc.patient_id,
-        name: acc.fullName,
-        exp: Math.floor(Date.now() / 1000) + 86400 * 7,
-      })).toString('base64')}`;
+    const missingSummary =
+      missingEnvVars.length > 0
+        ? `Missing server-side Supabase configuration: ${missingEnvVars.join(', ')}.`
+        : 'Unable to reach Supabase PostgreSQL to verify credentials.';
 
-      return res.json({
-        success: true,
-        isDemoMode: true,
-        role: acc.role,
-        token: demoToken,
-        refreshToken: `refresh_${Date.now()}`,
-        expiresAt: Math.floor(Date.now() / 1000) + 86400 * 7,
-        expiresIn: 86400 * 7,
-        mustChangePassword: false,
-        patientId: acc.patient_id,
-        doctorId: acc.doctor_id,
-        staffId: acc.staff_id,
-        patient: {
-          patient_id: acc.patient_id || 'P1001',
-          name: acc.fullName || 'Hospital User',
-          first_name: (acc.fullName || '').split(' ')[0] || 'Hospital',
-          last_name: (acc.fullName || '').split(' ').slice(1).join(' ') || 'User',
-          email: acc.email,
-          phone: acc.phone || '+1 (555) 234-8000',
-          phone_number: acc.phone || '+1 (555) 234-8000',
-          date_of_birth: acc.date_of_birth || '1990-01-01',
-          gender: 'Not specified',
-          city: 'Metro Medical District',
-        },
-        user: {
-          id: acc.id,
-          email: acc.email,
-          role: acc.role,
-          name: acc.fullName,
-          patient_id: acc.patient_id,
-          doctor_id: acc.doctor_id,
-          staff_id: acc.staff_id,
-          specialty: acc.specialty,
-          department: acc.department,
-          is_active: true,
-          status: 'active',
-        },
-        message: `Authenticated successfully as ${acc.role}.`,
-      });
-    }
-
-    return res.status(401).json({
+    return res.status(503).json({
       success: false,
-      message: 'Invalid credentials. User account not found in hospital registry.',
+      errorType: 'DATABASE_NOT_CONFIGURED',
+      message: `${missingSummary} Live Supabase authentication is required for sign-in.`,
+      diagnostic: {
+        code: 'SUPABASE_AUTH_NOT_CONFIGURED',
+        title: 'Supabase authentication is not fully configured',
+        reason: missingSummary,
+        resolutionSteps: [
+          'Configure the missing secret(s) in AI Studio Settings → Secrets and restart the server.',
+          'Once connected, sign in again to receive a live Supabase session.',
+        ],
+        category: 'server_config',
+        suggestedActions: ['retry'],
+        adminDetails: {
+          summary: missingSummary,
+          technicalCode: 'SUPABASE_AUTH_NOT_CONFIGURED',
+          checklist: [
+            'Ensure SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY are set on the Express server (matching the FastAPI backend project).',
+            'Never expose SUPABASE_SERVICE_ROLE_KEY in frontend/VITE_ variables or /api/config.',
+            'Confirm /api/db/health returns status "connected".',
+          ],
+        },
+      },
     });
   }
 
@@ -3209,7 +3112,7 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
         hospital_branch: doc?.hospital_branch || doc?.city || 'Main Campus',
         department_name: a.department_name || doc?.department_name || '',
         appointment_date: a.appointment_date,
-        appointment_time: a.appointment_time,
+        appointment_time: String(a.appointment_time || '').slice(0, 5),
         appointment_type: a.appointment_type || a.consultation_type || 'In-Person',
         consultation_type: a.appointment_type || a.consultation_type || 'In-Person',
         booking_channel: a.booking_channel || 'Online Portal',
@@ -3378,21 +3281,30 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
       };
     });
 
+    // 7. Load DB-backed deduplicated patient notifications (deriving cleanly from verified appointments if migration is pending)
+    const { notifications, source: notificationSource } = await loadPatientNotifications(
+      adminClient,
+      patientId,
+      allAppointments
+    );
+
     return res.json({
       success: true,
       data: {
         patient,
         upcomingAppointments,
+        allAppointments,
         completedEncounters,
         labReports,
         prescriptions,
         feedbackList,
-        notifications: [],
+        notifications,
         backendStatus: {
           connected: true,
           engine: 'Supabase PostgreSQL',
           schema: 'Canonical Silver Schema',
           notice: 'Live Database',
+          notificationSource,
         },
       },
     });
@@ -3402,6 +3314,20 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
       message: `Failed to load patient dashboard: ${sanitizeError(err)}`,
     });
   }
+});
+
+// 8b. Mark Patient Notifications as Read
+app.post('/api/patient/notifications/read', authenticateToken, requirePatientRole, async (req: Request, res: Response) => {
+  const patientId = (req as any).authenticatedPatientId;
+  const adminClient = getSupabaseAdmin();
+  if (!adminClient || !patientId) {
+    return res.json({ success: true, persisted: false });
+  }
+  const notificationIds = Array.isArray(req.body?.ids)
+    ? req.body.ids.filter((id: unknown): id is string => typeof id === 'string')
+    : undefined;
+  const result = await markPatientNotificationsRead(adminClient, patientId, notificationIds);
+  return res.json(result);
 });
 
 // 9. Submit Patient Feedback
@@ -4217,6 +4143,18 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
       created_at: appointmentData.created_at,
     };
 
+    await upsertAppointmentNotification(client, {
+      patientId,
+      appointmentId: appointmentData.appointment_id,
+      doctorName: doctor.doctor_name || 'Assigned Physician',
+      specialty: (doctor as any).specialization || doctor.specialty || null,
+      appointmentDate: appointmentData.appointment_date,
+      appointmentTime: String(appointmentData.appointment_time || normalizedTime).slice(0, 5),
+      status: appointmentData.status,
+      eventKind:
+        String(appointmentData.status || '').toLowerCase() === 'confirmed' ? 'confirmed' : 'booked',
+    });
+
     return res.json({
       success: true,
       message: 'Appointment scheduled successfully.',
@@ -4284,6 +4222,23 @@ app.post('/api/booking/cancel', authenticateToken, requirePatientRole, async (re
         message: error?.message || `Appointment not found, does not belong to patient ${patientId}, or is not in cancellable state.`,
       });
     }
+
+    const { data: docInfo } = await client
+      .from('silver_doctors')
+      .select('doctor_name, specialty')
+      .eq('doctor_id', data.doctor_id)
+      .maybeSingle();
+
+    await upsertAppointmentNotification(client, {
+      patientId,
+      appointmentId: data.appointment_id,
+      doctorName: docInfo?.doctor_name || 'Assigned Physician',
+      specialty: docInfo?.specialty || null,
+      appointmentDate: data.appointment_date,
+      appointmentTime: String(data.appointment_time || '').slice(0, 5),
+      status: data.status || 'Cancelled',
+      eventKind: 'cancelled',
+    });
 
     return res.json({
       success: true,
@@ -9225,6 +9180,327 @@ app.delete('/api/ai/session/:sessionId', async (req: Request, res: Response) => 
 });
 
 // ============================================================================
+// UNIFIED APPOINTMENT AGENT (Gemini Interactions + Shared Live Supabase Tools)
+// ============================================================================
+
+app.post('/api/appointment-agent/assistant', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({
+      success: false,
+      detail: 'Authentication required. Please sign in again to continue with the Appointment Agent.',
+    });
+  }
+
+  const token = authHeader.slice(7).trim();
+  const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const rawSessionId = typeof req.body?.session_id === 'string' ? req.body.session_id.trim() : '';
+
+  if (!rawMessage) {
+    return res.status(400).json({
+      success: false,
+      detail: 'Message cannot be empty.',
+    });
+  }
+  if (rawMessage.length > 4000) {
+    return res.status(400).json({
+      success: false,
+      detail: 'Message exceeds maximum length of 4000 characters.',
+    });
+  }
+  if (!rawSessionId || rawSessionId.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(rawSessionId)) {
+    return res.status(400).json({
+      success: false,
+      detail: 'A valid session_id is required.',
+    });
+  }
+
+  const auth = await verifySupabaseUserAndPatient(token);
+  if (!auth.valid) {
+    return res.status(auth.statusCode || 401).json({
+      success: false,
+      detail: auth.error || 'Authentication failed. Please sign in again.',
+    });
+  }
+
+  const result = await runAppointmentAgentTextTurn({
+    auth,
+    sessionId: rawSessionId,
+    message: rawMessage,
+  });
+
+  if (!result.ok) {
+    return res.status(result.statusCode || 500).json({
+      success: false,
+      detail: result.error || 'The appointment agent encountered an internal error.',
+    });
+  }
+
+  return res.json({
+    success: true,
+    session_id: result.sessionId || rawSessionId,
+    reply: result.reply,
+    ...(result.bookedAppointment ? { appointment: result.bookedAppointment } : {}),
+  });
+});
+
+// ============================================================================
+// PYTHON FASTAPI APPOINTMENT AGENT PROXY (Render FastAPI /chat)
+// ============================================================================
+
+app.post('/api/appointment-agent/chat', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ') || authHeader.slice(7).trim().length === 0) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication token is required to reach the MediAI Appointment Agent.',
+    });
+  }
+
+  const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  if (!rawMessage) {
+    return res.status(400).json({
+      success: false,
+      message: 'A message is required.',
+    });
+  }
+
+  if (rawMessage.length > 4000) {
+    return res.status(400).json({
+      success: false,
+      message: 'Message exceeds maximum length of 4000 characters.',
+    });
+  }
+
+  const rawAgentUrl = (
+    process.env.APPOINTMENT_AGENT_URL || 'https://mediai-intelligent-appointment-agent.onrender.com'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const endpoint = rawAgentUrl.endsWith('/chat') ? rawAgentUrl : `${rawAgentUrl}/chat`;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 70000);
+
+  try {
+    const upstreamRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: authHeader,
+      },
+      body: JSON.stringify({
+        session_id: typeof req.body?.session_id === 'string' ? req.body.session_id : undefined,
+        message: rawMessage,
+      }),
+      signal: controller.signal,
+    });
+
+    const payloadText = await upstreamRes.text();
+    let parsed: Record<string, any> = {};
+    try {
+      parsed = payloadText ? JSON.parse(payloadText) : {};
+    } catch {
+      parsed = { raw: payloadText };
+    }
+
+    if (!upstreamRes.ok) {
+      return res.status(upstreamRes.status).json({
+        success: false,
+        message:
+          parsed.detail ||
+          parsed.message ||
+          parsed.error ||
+          `Appointment Agent returned HTTP ${upstreamRes.status}.`,
+        ...parsed,
+      });
+    }
+
+    return res.json(parsed);
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
+    return res.status(isAbort ? 504 : 503).json({
+      success: false,
+      message: isAbort
+        ? 'The MediAI Appointment Agent took too long to respond (it may be waking up). Please try again.'
+        : 'Unable to reach the MediAI Appointment Agent service. Please try again shortly.',
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+});
+
+// Dedicated v1beta audio client for pre-recorded speech transcription (gemini-3.5-transcribe).
+const audioAi = process.env.GEMINI_API_KEY?.trim()
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY.trim(),
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const MAX_VOICE_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB cap for voice utterances
+const ALLOWED_VOICE_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/aac',
+]);
+
+const voiceAudioUploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_VOICE_AUDIO_BYTES,
+    files: 1,
+  },
+});
+
+app.post(
+  '/api/appointment-agent/transcribe',
+  authenticateToken,
+  (req: Request, res: Response, next: NextFunction) => {
+    voiceAudioUploadMiddleware.single('audio')(req, res, (err: any) => {
+      if (err) {
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(413).json({
+            success: false,
+            message: 'Recorded voice clip exceeds the 10 MB limit. Please speak a shorter message.',
+          });
+        }
+        return res.status(400).json({
+          success: false,
+          message: 'Unable to process uploaded audio recording.',
+        });
+      }
+      return next();
+    });
+  },
+  async (req: Request, res: Response) => {
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'A non-empty audio recording is required for transcription.',
+      });
+    }
+
+    const rawMime = (req.file.mimetype || 'audio/webm').split(';')[0].trim().toLowerCase();
+    const mimeType = rawMime === 'audio/wave' || rawMime === 'audio/x-wav' ? 'audio/wav' : rawMime;
+    if (!ALLOWED_VOICE_AUDIO_MIMES.has(rawMime)) {
+      return res.status(400).json({
+        success: false,
+        message: `Unsupported audio format (${rawMime}).`,
+      });
+    }
+
+    const rawLang = typeof req.body?.language === 'string' ? req.body.language.trim() : 'en-US';
+    const safeLang = /^[a-z]{2}(-[A-Z]{2})?$/i.test(rawLang) ? rawLang : 'en-US';
+
+    if (audioAi) {
+      try {
+        const interaction = await audioAi.interactions.create({
+          model: 'gemini-3.5-transcribe',
+          input: [
+            {
+              type: 'audio',
+              data: req.file.buffer.toString('base64'),
+              mime_type: mimeType,
+            },
+            {
+              type: 'text',
+              text: `Transcribe the spoken words verbatim in ${safeLang}. Output only the transcribed text with standard punctuation. If the recording contains only silence or unintelligible background noise, output an empty string.`,
+            },
+          ],
+          store: false,
+        });
+
+        const transcript = (interaction.output_text || '').trim();
+        return res.json({
+          success: true,
+          transcript,
+          provider: 'gemini',
+        });
+      } catch (err: any) {
+        console.error('[MediAI][Transcribe] Gemini audio transcription failed:', err?.message || err);
+        if (!process.env.GROQ_API_KEY?.trim()) {
+          return res.status(502).json({
+            success: false,
+            message: 'Voice transcription failed temporarily. Please try again or type your message below.',
+          });
+        }
+      }
+    }
+
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (groqKey) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
+      try {
+        const ext = mimeType.includes('mp4')
+          ? 'm4a'
+          : mimeType.includes('ogg')
+          ? 'ogg'
+          : mimeType.includes('wav')
+          ? 'wav'
+          : 'webm';
+        const formData = new FormData();
+        formData.append(
+          'file',
+          new Blob([new Uint8Array(req.file.buffer)], { type: mimeType }),
+          `speech.${ext}`
+        );
+        formData.append('model', 'whisper-large-v3-turbo');
+        formData.append('language', safeLang.split('-')[0].toLowerCase());
+
+        const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${groqKey}`,
+          },
+          body: formData,
+          signal: controller.signal,
+        });
+
+        if (groqRes.ok) {
+          const groqJson = (await groqRes.json()) as { text?: string };
+          return res.json({
+            success: true,
+            transcript: (groqJson.text || '').trim(),
+            provider: 'groq',
+          });
+        }
+
+        return res.status(502).json({
+          success: false,
+          message: 'Voice transcription failed temporarily. Please try again or type your message below.',
+        });
+      } catch {
+        return res.status(502).json({
+          success: false,
+          message: 'Voice transcription timed out. Please try again or type your message below.',
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    return res.status(503).json({
+      success: false,
+      message: 'Server voice transcription is not configured. Please type your message below.',
+    });
+  }
+);
+
+// ============================================================================
 // STATIC ASSETS & VITE INTEGRATION
 // ============================================================================
 
@@ -9257,6 +9533,8 @@ async function startServer() {
       console.log(`[MediAI] Status: Ready for Supabase PostgreSQL database integration.`);
     }
   });
+
+  attachAppointmentLiveVoiceServer(server);
 
   // Probe database connection in background so server listens on port 3000 immediately
   refreshDatabaseConnection()

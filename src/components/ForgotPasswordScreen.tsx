@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Mail,
   Lock,
@@ -29,6 +29,7 @@ interface ForgotPasswordScreenProps {
   onNavigate: (screen: ScreenState, role?: HospitalRole) => void;
   selectedRole: HospitalRole;
   onRoleChange: (role: HospitalRole) => void;
+  initialEmail?: string;
 }
 
 type ResetStep = 'request' | 'verify' | 'new-password' | 'completed';
@@ -37,9 +38,16 @@ export const ForgotPasswordScreen: React.FC<ForgotPasswordScreenProps> = ({
   onNavigate,
   selectedRole,
   onRoleChange,
+  initialEmail,
 }) => {
   const [step, setStep] = useState<ResetStep>('request');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(initialEmail || '');
+
+  useEffect(() => {
+    if (initialEmail && initialEmail.trim()) {
+      setEmail(initialEmail.trim());
+    }
+  }, [initialEmail]);
   const [code, setCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');

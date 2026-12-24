@@ -11,7 +11,7 @@ export function sanitizeError(err: any): string {
   const str = typeof err === 'string' ? err : err?.message || String(err);
   return str
     .replace(/(password|passwd|pwd)=[^\s&;]+/gi, '$1=******')
-    .replace(/\/\/[^:]+:[^@]+@/g, '//***:***@');
+    .replace(/\/\/[^:/@\s]+:[^/@\s]+@/g, '//***:***@');
 }
 
 export interface SupabaseConfig {
@@ -21,22 +21,85 @@ export interface SupabaseConfig {
   hasAnonKey: boolean;
 }
 
-// Read configuration strictly from server-side environment variables
+export function isValidSupabaseUrl(value?: string | null): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (
+    trimmed.includes('[PROJECT_REF]') ||
+    trimmed.includes('example.com') ||
+    trimmed.includes('your-')
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isValidSupabaseKey(value?: string | null): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (trimmed.length < 20) return false;
+  if (
+    trimmed.includes('your-') ||
+    trimmed.includes('[PROJECT_REF]') ||
+    trimmed.includes('placeholder')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function resolveServerSupabaseUrl(): string | null {
+  const candidates = [process.env.SUPABASE_URL, process.env.VITE_SUPABASE_URL];
+  for (const c of candidates) {
+    if (isValidSupabaseUrl(c)) return c.trim();
+  }
+  return null;
+}
+
+function resolveServerSupabaseAnonKey(): string | null {
+  const candidates = [process.env.SUPABASE_ANON_KEY, process.env.VITE_SUPABASE_ANON_KEY];
+  for (const c of candidates) {
+    if (isValidSupabaseKey(c)) return c.trim();
+  }
+  return null;
+}
+
+function resolveServerSupabaseServiceKey(): string | null {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  return isValidSupabaseKey(key) ? key.trim() : null;
+}
+
+export function getPublicSupabaseConfig(): {
+  configured: boolean;
+  supabaseUrl: string | null;
+  supabaseAnonKey: string | null;
+} {
+  const supabaseUrl = resolveServerSupabaseUrl();
+  const supabaseAnonKey = resolveServerSupabaseAnonKey();
+  return {
+    configured: Boolean(supabaseUrl && supabaseAnonKey),
+    supabaseUrl,
+    supabaseAnonKey,
+  };
+}
+
+// Read configuration strictly from server-side environment variables (with safe URL/anon fallback)
 export function getSupabaseConfig(): SupabaseConfig {
-  const supabaseUrl = process.env.SUPABASE_URL?.trim() || null;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || null;
-  const anonKey = process.env.SUPABASE_ANON_KEY?.trim() || null;
-
-  const isPlaceholderUrl = !supabaseUrl || supabaseUrl.includes('[PROJECT_REF]') || supabaseUrl.includes('example.com');
-  const isPlaceholderKey = !serviceRoleKey || serviceRoleKey.includes('your-') || serviceRoleKey.length < 20;
-
-  const configured = Boolean(supabaseUrl && !isPlaceholderUrl && serviceRoleKey && !isPlaceholderKey);
+  const supabaseUrl = resolveServerSupabaseUrl();
+  const serviceRoleKey = resolveServerSupabaseServiceKey();
+  const anonKey = resolveServerSupabaseAnonKey();
 
   return {
-    configured,
-    supabaseUrl: isPlaceholderUrl ? null : supabaseUrl,
-    hasServiceRoleKey: Boolean(serviceRoleKey && !isPlaceholderKey),
-    hasAnonKey: Boolean(anonKey && !anonKey.includes('your-')),
+    configured: Boolean(supabaseUrl && serviceRoleKey),
+    supabaseUrl,
+    hasServiceRoleKey: Boolean(serviceRoleKey),
+    hasAnonKey: Boolean(anonKey),
   };
 }
 
@@ -45,10 +108,8 @@ let anonClient: SupabaseClient | null = null;
 
 export function getSupabaseAdmin(): SupabaseClient | null {
   const config = getSupabaseConfig();
-  if (!config.configured || !config.supabaseUrl) return null;
-
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!serviceRoleKey) return null;
+  const serviceRoleKey = resolveServerSupabaseServiceKey();
+  if (!config.configured || !config.supabaseUrl || !serviceRoleKey) return null;
 
   if (!adminClient) {
     adminClient = createClient(config.supabaseUrl, serviceRoleKey, {
@@ -62,12 +123,12 @@ export function getSupabaseAdmin(): SupabaseClient | null {
 }
 
 export function getSupabaseAnon(): SupabaseClient | null {
-  const config = getSupabaseConfig();
-  const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
-  if (!config.supabaseUrl || !anonKey || anonKey.includes('your-')) return null;
+  const supabaseUrl = resolveServerSupabaseUrl();
+  const anonKey = resolveServerSupabaseAnonKey();
+  if (!supabaseUrl || !anonKey) return null;
 
   if (!anonClient) {
-    anonClient = createClient(config.supabaseUrl, anonKey, {
+    anonClient = createClient(supabaseUrl, anonKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,
@@ -82,11 +143,11 @@ export function getSupabaseAnon(): SupabaseClient | null {
  * ensuring requests execute under that user's identity and RLS policies.
  */
 export function getSupabaseUserClient(token: string): SupabaseClient | null {
-  const config = getSupabaseConfig();
-  const anonKey = process.env.SUPABASE_ANON_KEY?.trim() || process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!config.supabaseUrl || !anonKey) return null;
+  const supabaseUrl = resolveServerSupabaseUrl();
+  const anonKey = resolveServerSupabaseAnonKey();
+  if (!supabaseUrl || !anonKey) return null;
 
-  return createClient(config.supabaseUrl, anonKey, {
+  return createClient(supabaseUrl, anonKey, {
     auth: {
       autoRefreshToken: false,
       persistSession: false,

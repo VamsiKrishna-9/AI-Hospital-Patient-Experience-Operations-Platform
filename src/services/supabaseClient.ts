@@ -3,60 +3,106 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, SupabaseClient, AuthChangeEvent, Session } from '@supabase/supabase-js';
 
-// Browser-safe Supabase client initialization fetching configuration securely from /api/config
 let client: SupabaseClient | null = null;
 let initPromise: Promise<SupabaseClient | null> | null = null;
+let resolvedProjectHost: string | null = null;
 
-const getEnvVar = (key: string): string => {
+function isValidPublicUrl(value?: string | null): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (
+    trimmed.includes('[PROJECT_REF]') ||
+    trimmed.includes('example.com') ||
+    trimmed.includes('your-')
+  ) {
+    return false;
+  }
   try {
-    const metaEnv = (import.meta as any).env;
-    if (metaEnv && metaEnv[key]) return metaEnv[key];
-  } catch {}
-  try {
-    // @ts-ignore
-    if (typeof window !== 'undefined' && (window as any)[key]) return (window as any)[key];
-  } catch {}
-  return '';
-};
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidPublicKey(value?: string | null): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (trimmed.length < 20) return false;
+  if (
+    trimmed.includes('your-') ||
+    trimmed.includes('[PROJECT_REF]') ||
+    trimmed.includes('placeholder')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function readStaticViteConfig(): { url: string | null; anonKey: string | null } {
+  // Static property reads allow Vite to inline build-time VITE_* variables cleanly
+  const rawUrl = import.meta.env?.VITE_SUPABASE_URL as string | undefined;
+  const rawAnon = import.meta.env?.VITE_SUPABASE_ANON_KEY as string | undefined;
+  return {
+    url: isValidPublicUrl(rawUrl) ? rawUrl.trim() : null,
+    anonKey: isValidPublicKey(rawAnon) ? rawAnon.trim() : null,
+  };
+}
 
 export const getSupabaseBrowserClient = async (): Promise<SupabaseClient | null> => {
   if (client) return client;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    // 1. Check build-time or window env vars first
-    let url = getEnvVar('VITE_SUPABASE_URL') || getEnvVar('SUPABASE_URL');
-    let anon = getEnvVar('VITE_SUPABASE_ANON_KEY') || getEnvVar('SUPABASE_ANON_KEY');
+    const staticCfg = readStaticViteConfig();
+    let url = staticCfg.url;
+    let anon = staticCfg.anonKey;
 
-    // 2. If missing, fetch securely from backend /api/config endpoint
-    if (!url || !anon || url.includes('example.com') || url.includes('[PROJECT_REF]')) {
+    if (!url || !anon) {
       try {
-        const configEndpoint = typeof window !== 'undefined' ? '/api/config' : 'http://localhost:3000/api/config';
+        const configEndpoint =
+          typeof window !== 'undefined' ? '/api/config' : 'http://localhost:3000/api/config';
         const res = await fetch(configEndpoint);
         const data = await res.json().catch(() => ({}));
-        if (data.success && data.supabaseUrl && data.supabaseAnonKey) {
-          url = data.supabaseUrl;
-          anon = data.supabaseAnonKey;
+        if (
+          data?.success &&
+          isValidPublicUrl(data?.supabaseUrl) &&
+          isValidPublicKey(data?.supabaseAnonKey)
+        ) {
+          url = data.supabaseUrl.trim();
+          anon = data.supabaseAnonKey.trim();
         }
       } catch (err) {
         console.warn('Failed to fetch public Supabase config from /api/config:', err);
       }
     }
 
-    if (url && anon && !url.includes('example.com') && !url.includes('[PROJECT_REF]')) {
+    if (url && anon) {
       try {
         client = createClient(url, anon, {
           auth: {
+            flowType: 'pkce',
             persistSession: true,
             autoRefreshToken: true,
-            detectSessionInUrl: true,
+            detectSessionInUrl: false,
           },
         });
+        try {
+          resolvedProjectHost = new URL(url).host;
+        } catch {
+          resolvedProjectHost = null;
+        }
       } catch (err) {
         console.error('Failed to create Supabase browser client instance:', err);
       }
+    }
+
+    if (!client) {
+      // Allow re-attempt if configuration was temporarily missing
+      initPromise = null;
     }
 
     return client;
@@ -70,17 +116,35 @@ export const isSupabaseConfigured = async (): Promise<boolean> => {
   return Boolean(cli);
 };
 
-// Singleton export with async initialization fallback
+export const getSupabaseClientStatus = async (): Promise<{
+  configured: boolean;
+  projectHost: string | null;
+}> => {
+  const cli = await getSupabaseBrowserClient();
+  return {
+    configured: Boolean(cli),
+    projectHost: cli ? resolvedProjectHost : null,
+  };
+};
+
 export const supabase = {
   auth: {
-    signInWithOAuth: async (options: any) => {
+    signInWithOAuth: async (options: {
+      provider: 'google';
+      options?: {
+        redirectTo?: string;
+        skipBrowserRedirect?: boolean;
+        queryParams?: Record<string, string>;
+      };
+    }) => {
       const cli = await getSupabaseBrowserClient();
       if (!cli) {
         return {
-          data: null,
+          data: { provider: options.provider, url: null },
           error: {
             name: 'SupabaseNotConfiguredError',
-            message: 'Supabase client not configured. Please configure SUPABASE_URL and SUPABASE_ANON_KEY in your AI Studio Secrets.',
+            message:
+              'Supabase is not configured. Please configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or server SUPABASE_URL and SUPABASE_ANON_KEY) to enable Google Sign-In.',
             isUnconfigured: true,
           },
         };
@@ -99,7 +163,7 @@ export const supabase = {
           data: { session: null, user: null },
           error: {
             name: 'SupabaseNotConfiguredError',
-            message: 'Supabase client not configured.',
+            message: 'Supabase client is not configured.',
           },
         };
       }
@@ -107,19 +171,68 @@ export const supabase = {
     },
     getUser: async (jwt?: string) => {
       const cli = await getSupabaseBrowserClient();
-      if (!cli) return { data: { user: null }, error: { name: 'SupabaseNotConfiguredError', message: 'Client not configured' } };
+      if (!cli) {
+        return {
+          data: { user: null },
+          error: { name: 'SupabaseNotConfiguredError', message: 'Supabase client is not configured.' },
+        };
+      }
       return cli.auth.getUser(jwt);
     },
-    signOut: async () => {
+    refreshSession: async () => {
+      const cli = await getSupabaseBrowserClient();
+      if (!cli) {
+        return {
+          data: { session: null, user: null },
+          error: { name: 'SupabaseNotConfiguredError', message: 'Supabase client is not configured.' },
+        };
+      }
+      return cli.auth.refreshSession();
+    },
+    setSession: async (currentSession: { access_token: string; refresh_token: string }) => {
+      const cli = await getSupabaseBrowserClient();
+      if (!cli) {
+        return {
+          data: { session: null, user: null },
+          error: { name: 'SupabaseNotConfiguredError', message: 'Supabase client is not configured.' },
+        };
+      }
+      return cli.auth.setSession(currentSession);
+    },
+    signOut: async (options?: { scope?: 'global' | 'local' | 'others' }) => {
       const cli = await getSupabaseBrowserClient();
       if (!cli) return { error: null };
-      return cli.auth.signOut();
+      return cli.auth.signOut(options);
     },
-    onAuthStateChange: (callback: any) => {
+    onAuthStateChange: (
+      callback: (event: AuthChangeEvent, session: Session | null) => void
+    ) => {
+      let unsubscribed = false;
+      let realSubscription: { unsubscribe: () => void } | null = null;
+
       getSupabaseBrowserClient().then((cli) => {
-        if (cli) cli.auth.onAuthStateChange(callback);
+        if (!cli || unsubscribed) return;
+        const { data } = cli.auth.onAuthStateChange(callback);
+        if (unsubscribed) {
+          data?.subscription?.unsubscribe();
+        } else {
+          realSubscription = data?.subscription || null;
+        }
       });
-      return { data: { subscription: { unsubscribe: () => {} } } };
+
+      return {
+        data: {
+          subscription: {
+            unsubscribe: () => {
+              unsubscribed = true;
+              if (realSubscription) {
+                realSubscription.unsubscribe();
+                realSubscription = null;
+              }
+            },
+          },
+        },
+      };
     },
   },
-} as any;
+};

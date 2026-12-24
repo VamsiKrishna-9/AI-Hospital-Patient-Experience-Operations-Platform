@@ -5,10 +5,41 @@
 
 import {
   AuthResponse,
+  AuthUser,
   HospitalRole,
   LoginFormData,
+  RegistrationDiagnostic,
   SignupFormData,
 } from '../types/auth';
+import { supabase } from './supabaseClient';
+import { parseJsonOrDiagnoseResponse } from '../utils/httpResponseDiagnostics';
+
+export interface OAuthResolveResult {
+  success: boolean;
+  status?: 'authenticated' | 'needs_profile' | 'inactive';
+  user?: AuthUser;
+  role?: HospitalRole;
+  authUser?: { id: string; email: string; name?: string };
+  message?: string;
+  statusCode?: number;
+  diagnostic?: RegistrationDiagnostic;
+}
+
+export interface GoogleOAuthLaunchResult {
+  completed: boolean;
+  redirecting?: boolean;
+  cancelled?: boolean;
+  status?: 'authenticated' | 'needs_profile';
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  user?: AuthUser;
+  role?: HospitalRole;
+  authUser?: { id: string; email: string; name?: string };
+  error?: string;
+  diagnostic?: RegistrationDiagnostic;
+  statusCode?: number;
+}
 
 class AuthService {
   private static readonly ACCESS_TOKEN_KEY = 'mediai_access_token';
@@ -54,19 +85,42 @@ class AuthService {
   public saveSession(token: string, user: any, refreshToken?: string, expiresAt?: number): void {
     try {
       sessionStorage.setItem(AuthService.ACCESS_TOKEN_KEY, token);
-      // Backward compatibility with legacy key
       sessionStorage.setItem(AuthService.LEGACY_TOKEN_KEY, token);
       if (user) {
         sessionStorage.setItem(AuthService.SESSION_USER_KEY, JSON.stringify(user));
       }
       if (refreshToken) {
         sessionStorage.setItem(AuthService.REFRESH_TOKEN_KEY, refreshToken);
+      } else {
+        sessionStorage.removeItem(AuthService.REFRESH_TOKEN_KEY);
       }
       if (expiresAt) {
         sessionStorage.setItem(AuthService.EXPIRES_AT_KEY, String(expiresAt));
+      } else {
+        sessionStorage.removeItem(AuthService.EXPIRES_AT_KEY);
       }
       if (user?.patient_id) {
         sessionStorage.setItem(AuthService.CURRENT_PATIENT_KEY, user.patient_id);
+      } else {
+        sessionStorage.removeItem(AuthService.CURRENT_PATIENT_KEY);
+      }
+
+      // Keep the Supabase browser client session synchronized with backend-issued JWT sessions
+      if (
+        token &&
+        refreshToken &&
+        !refreshToken.startsWith('refresh_') &&
+        token.split('.').length === 3
+      ) {
+        supabase.auth
+          .getSession()
+          .then(({ data }) => {
+            if (data?.session?.access_token !== token) {
+              return supabase.auth.setSession({ access_token: token, refresh_token: refreshToken });
+            }
+            return undefined;
+          })
+          .catch(() => {});
       }
     } catch {
       // session storage disabled
@@ -87,7 +141,6 @@ class AuthService {
       return (
         sessionStorage.getItem(AuthService.ACCESS_TOKEN_KEY) ||
         sessionStorage.getItem(AuthService.LEGACY_TOKEN_KEY) ||
-        localStorage.getItem('mediai_remembered_token') ||
         null
       );
     } catch {
@@ -115,7 +168,6 @@ class AuthService {
         expiresAtSec = parseInt(expiresAtStr, 10);
       }
 
-      // Fallback: decode JWT expiration from token payload if EXPIRES_AT_KEY is missing
       if (!expiresAtSec || isNaN(expiresAtSec)) {
         const token = this.getAuthToken();
         if (token && token.includes('.')) {
@@ -136,7 +188,6 @@ class AuthService {
       }
 
       if (!expiresAtSec || isNaN(expiresAtSec)) return false;
-      // Consider expired if within 60 seconds of expiration
       const nowSec = Math.floor(Date.now() / 1000);
       return nowSec >= (expiresAtSec - 60);
     } catch {
@@ -156,16 +207,21 @@ class AuthService {
       try {
         const response = await fetch('/api/auth/refresh', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          credentials: 'same-origin',
           body: JSON.stringify({ refreshToken }),
         });
 
-        const data = await response.json().catch(() => ({}));
+        const parsed = await parseJsonOrDiagnoseResponse(response, '/api/auth/refresh');
+        const data = parsed.data || {};
         if (!response.ok || !data.success || !data.token) {
           return false;
         }
 
-        const activeUser = this.getActiveUser() || data.user;
+        const activeUser = data.user || this.getActiveUser();
         this.saveSession(data.token, activeUser, data.refreshToken, data.expiresAt);
         return true;
       } catch {
@@ -180,6 +236,7 @@ class AuthService {
 
   public handleSessionExpired(): void {
     this.clearSession();
+    supabase.auth.signOut().catch(() => {});
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mediai:session-expired'));
     }
@@ -211,6 +268,198 @@ class AuthService {
     }
   }
 
+  public async logout(): Promise<void> {
+    const token = this.getAuthToken();
+    try {
+      if (token) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+      }
+      await supabase.auth.signOut().catch(() => {});
+    } finally {
+      this.clearSession();
+    }
+  }
+
+  /**
+   * Resolve authenticated Supabase JWT against MediAI PostgreSQL profile registry.
+   */
+  public async resolveOAuthSession(accessToken: string): Promise<OAuthResolveResult> {
+    try {
+      const res = await fetch('/api/auth/oauth/resolve', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ token: accessToken }),
+      });
+
+      const parsed = await parseJsonOrDiagnoseResponse(res, '/api/auth/oauth/resolve');
+      const data = parsed.data;
+      const isOk = Boolean(res.ok && parsed.okJson && data?.success);
+
+      let diagnostic: RegistrationDiagnostic | undefined = data?.diagnostic || parsed.diagnostic;
+      if (!isOk && !diagnostic) {
+        if (!data) {
+          diagnostic = parsed.diagnostic;
+        } else if (res.status === 503 || data.errorType === 'DATABASE_NOT_CONFIGURED') {
+          diagnostic = {
+            code: data.errorType || 'DATABASE_NOT_CONFIGURED',
+            title: 'Hospital database connection is unavailable',
+            reason: data.message || 'MediAI cannot reach the hospital database to verify your account.',
+            resolutionSteps: [
+              'Wait a moment and try again.',
+              'If this persists, expand "Admin & Setup Details" below.',
+            ],
+            category: 'server_config',
+            suggestedActions: ['retry'],
+            adminDetails: {
+              summary: data.message || 'Database service unavailable (HTTP 503).',
+              technicalCode: 'DATABASE_NOT_CONFIGURED',
+              checklist: [
+                'Verify SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY are configured on the server.',
+                'Check /api/db/health and restart the MediAI server.',
+              ],
+            },
+          };
+        } else if (res.status === 401) {
+          diagnostic = {
+            code: 'OAUTH_SESSION_EXPIRED',
+            title: 'Google sign-in session could not be verified',
+            reason: data.message || 'Your Google session expired or was rejected. Please sign in again.',
+            resolutionSteps: ['Click "Continue with Google" again to obtain a fresh session.'],
+            category: 'oauth_session',
+            suggestedActions: ['restart_google_oauth', 'retry'],
+          };
+        } else {
+          diagnostic = {
+            code: 'OAUTH_RESOLVE_ERROR',
+            title: 'Unable to resolve your MediAI profile',
+            reason: data.message || 'Unable to resolve your MediAI account profile.',
+            resolutionSteps: [
+              'Try signing in with Google again.',
+              'If the issue continues, check "Admin & Setup Details" or contact MediAI support.',
+            ],
+            category: 'database',
+            suggestedActions: ['retry'],
+          };
+        }
+      }
+
+      return {
+        success: isOk,
+        status: data?.status,
+        user: data?.user,
+        role: data?.role,
+        authUser: data?.authUser,
+        message: data?.message || diagnostic?.reason,
+        statusCode: res.status,
+        diagnostic,
+      };
+    } catch (err: any) {
+      const reason = err?.message || 'Unable to reach authentication server.';
+      return {
+        success: false,
+        statusCode: 0,
+        message: reason,
+        diagnostic: {
+          code: 'NETWORK_UNREACHABLE',
+          title: 'Cannot reach the MediAI authentication server',
+          reason,
+          resolutionSteps: [
+            'Check your internet connection and verify the MediAI server is running.',
+            'Try clicking "Continue with Google" again.',
+          ],
+          category: 'network',
+          suggestedActions: ['retry'],
+        },
+      };
+    }
+  }
+
+  /**
+   * Initiate Google OAuth using Supabase's standard full-page OAuth redirect flow.
+   * Clears any stale local session state before starting so account switching stays isolated.
+   */
+  public async startGoogleOAuth(): Promise<GoogleOAuthLaunchResult> {
+    this.clearSession();
+    try {
+      await supabase.auth.signOut({ scope: 'local' });
+    } catch {
+      // ignore local cleanup failure
+    }
+
+    const redirectTo = `${window.location.origin}/auth/callback`;
+    const { data, error: oauthError } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo,
+        queryParams: {
+          prompt: 'select_account',
+        },
+      },
+    });
+
+    if (oauthError) {
+      const rawMsg = oauthError.message || 'Failed to start Google sign-in.';
+      const isProviderDisabled = /unsupported provider|provider is not enabled/i.test(rawMsg);
+      const friendlyMsg = isProviderDisabled
+        ? `Google OAuth provider is not enabled in your Supabase project. Enable Google under Authentication -> Providers in the Supabase Dashboard and add ${redirectTo} to Redirect URLs.`
+        : rawMsg;
+      return {
+        completed: false,
+        error: friendlyMsg,
+        diagnostic: {
+          code: isProviderDisabled ? 'GOOGLE_PROVIDER_DISABLED' : 'GOOGLE_OAUTH_INIT_FAILED',
+          title: isProviderDisabled
+            ? 'Google Sign-In is not enabled in Supabase'
+            : 'Could not start Google Sign-In',
+          reason: friendlyMsg,
+          resolutionSteps: isProviderDisabled
+            ? [
+                'Use email & password registration or sign-in while Google Sign-In is being configured.',
+                'Expand "Admin & Setup Details" for Supabase Google provider configuration steps.',
+              ]
+            : ['Try clicking "Continue with Google" again or register using email below.'],
+          category: isProviderDisabled ? 'server_config' : 'oauth_session',
+          suggestedActions: ['retry'],
+          adminDetails: {
+            summary: rawMsg,
+            technicalCode: isProviderDisabled ? 'SUPABASE_GOOGLE_PROVIDER_DISABLED' : 'OAUTH_INIT_ERROR',
+            checklist: [
+              'Enable Google under Supabase Dashboard -> Authentication -> Providers -> Google with Client ID and Secret.',
+              `Add ${redirectTo} to Supabase Dashboard -> Authentication -> URL Configuration -> Redirect URLs.`,
+            ],
+          },
+        },
+      };
+    }
+
+    if (!data?.url) {
+      const msg = 'Failed to retrieve authentication URL from Supabase.';
+      return {
+        completed: false,
+        error: msg,
+        diagnostic: {
+          code: 'GOOGLE_OAUTH_URL_MISSING',
+          title: 'Could not obtain Google authentication URL',
+          reason: msg,
+          resolutionSteps: ['Retry in a moment or verify Supabase client configuration.'],
+          category: 'server_config',
+          suggestedActions: ['retry'],
+        },
+      };
+    }
+
+    // supabase.auth.signInWithOAuth handles full-page browser redirection automatically.
+    return { completed: false, redirecting: true };
+  }
+
   /**
    * Common Unified Login for all 4 roles (Patient, Doctor, Staff, Admin)
    */
@@ -222,21 +471,33 @@ class AuthService {
     try {
       const response = await fetch('/api/auth/common-login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
         body: JSON.stringify({
           identifier: params.identifier,
           password: params.password,
         }),
       });
 
-      const result = await response.json().catch(() => ({}));
+      const parsed = await parseJsonOrDiagnoseResponse(response, '/api/auth/common-login');
+      const result = parsed.data;
 
-      if (!response.ok || !result.success) {
+      if (!response.ok || !parsed.okJson || !result?.success) {
+        const diagnostic: RegistrationDiagnostic | undefined =
+          result?.diagnostic || parsed.diagnostic;
         return {
           success: false,
           isDemoMode: false,
-          message: result.message || 'Invalid credentials. Please check your email address or ID.',
-          errors: result.errors,
+          statusCode: response.status,
+          message:
+            result?.message ||
+            diagnostic?.reason ||
+            'Invalid credentials. Please check your email address or ID.',
+          errors: result?.errors,
+          diagnostic,
         };
       }
 
@@ -383,18 +644,49 @@ class AuthService {
     try {
       const response = await fetch('/api/auth/common-register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
         body: JSON.stringify(data),
       });
 
-      const result = await response.json().catch(() => ({}));
+      const parsed = await parseJsonOrDiagnoseResponse(response, '/api/auth/common-register');
+      const result = parsed.data;
 
-      if (!response.ok || !result.success) {
+      if (!response.ok || !parsed.okJson || !result?.success) {
+        const diagnostic: RegistrationDiagnostic =
+          result?.diagnostic ||
+          parsed.diagnostic || {
+            code: response.status >= 500 ? 'SERVER_ERROR' : 'REGISTRATION_ERROR',
+            title:
+              response.status === 503
+                ? 'Registration service temporarily unavailable'
+                : 'Registration could not be completed',
+            reason:
+              result?.message ||
+              (response.status >= 500
+                ? 'The MediAI server returned an unexpected error while processing your registration.'
+                : 'Your registration details could not be accepted as submitted.'),
+            resolutionSteps: result?.errors
+              ? ['Review any highlighted fields and try submitting again.']
+              : [
+                  'Verify your submitted details and try submitting again.',
+                  'If the error persists, wait a moment and retry or contact MediAI support.',
+                ],
+            category: response.status >= 500 ? 'server_config' : 'validation',
+            fieldErrors: result?.errors,
+            suggestedActions: ['retry'],
+          };
+
         return {
           success: false,
           isDemoMode: false,
-          message: result.message || 'Failed to complete registration.',
-          errors: result.errors,
+          statusCode: response.status,
+          message: result?.message || diagnostic.reason,
+          errors: result?.errors || diagnostic.fieldErrors,
+          diagnostic,
         };
       }
 
@@ -405,6 +697,7 @@ class AuthService {
       return {
         success: true,
         isDemoMode: false,
+        statusCode: response.status,
         message: result.message || 'Registration successful.',
         user: result.user,
         patientId: result.patientId || result.user?.patient_id,
@@ -419,10 +712,124 @@ class AuthService {
         status: result.status,
       };
     } catch {
+      const networkDiagnostic: RegistrationDiagnostic = {
+        code: 'NETWORK_UNREACHABLE',
+        title: 'Cannot reach the MediAI registration server',
+        reason:
+          'A network interruption or server outage prevented your registration request from reaching MediAI.',
+        resolutionSteps: [
+          'Check your internet connection and verify the MediAI server is running.',
+          'Click "Dismiss & Retry" below to submit your registration again.',
+        ],
+        category: 'network',
+        suggestedActions: ['retry'],
+      };
+
       return {
         success: false,
         isDemoMode: false,
-        message: 'Network error during account registration.',
+        statusCode: 0,
+        message: networkDiagnostic.reason,
+        diagnostic: networkDiagnostic,
+      };
+    }
+  }
+
+  /**
+   * Complete Google OAuth patient onboarding profile with structured diagnostic support.
+   */
+  public async completeGoogleProfile(params: {
+    token: string;
+    fullName: string;
+    phone: string;
+    dateOfBirth: string;
+  }): Promise<AuthResponse> {
+    try {
+      const response = await fetch('/api/auth/oauth/complete-profile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${params.token}`,
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          token: params.token,
+          fullName: params.fullName,
+          phone: params.phone,
+          dateOfBirth: params.dateOfBirth,
+          requestedRole: 'patient',
+        }),
+      });
+
+      const parsed = await parseJsonOrDiagnoseResponse(
+        response,
+        '/api/auth/oauth/complete-profile'
+      );
+      const result = parsed.data;
+
+      if (!response.ok || !parsed.okJson || !result?.success) {
+        const diagnostic: RegistrationDiagnostic =
+          result?.diagnostic ||
+          parsed.diagnostic || {
+            code: response.status === 401 ? 'OAUTH_SESSION_EXPIRED' : 'ONBOARDING_ERROR',
+            title:
+              response.status === 401
+                ? 'Google sign-in session expired'
+                : response.status === 503
+                ? 'Registration service temporarily unavailable'
+                : 'Could not complete your Google profile',
+            reason:
+              result?.message || 'Unable to save your patient onboarding profile.',
+            resolutionSteps:
+              response.status === 401
+                ? ['Click "Sign In with Google Again" below to refresh your Google session.']
+                : ['Check the error reason above and try submitting again.'],
+            category:
+              response.status === 401
+                ? 'oauth_session'
+                : response.status >= 500
+                ? 'server_config'
+                : 'database',
+            fieldErrors: result?.errors,
+            suggestedActions:
+              response.status === 401 ? ['restart_google_oauth'] : ['retry'],
+          };
+
+        return {
+          success: false,
+          statusCode: response.status,
+          message: result?.message || diagnostic.reason,
+          errors: result?.errors || diagnostic.fieldErrors,
+          diagnostic,
+        };
+      }
+
+      return {
+        success: true,
+        statusCode: response.status,
+        message: result.message || 'Patient profile created.',
+        user: result.user,
+        role: result.role || result.user?.role || 'patient',
+      };
+    } catch {
+      const networkDiagnostic: RegistrationDiagnostic = {
+        code: 'NETWORK_UNREACHABLE',
+        title: 'Cannot reach the MediAI server',
+        reason:
+          'A network interruption prevented saving your Google onboarding profile.',
+        resolutionSteps: [
+          'Verify your internet connection and click "Dismiss & Retry" below.',
+        ],
+        category: 'network',
+        suggestedActions: ['retry'],
+      };
+
+      return {
+        success: false,
+        statusCode: 0,
+        message: networkDiagnostic.reason,
+        diagnostic: networkDiagnostic,
       };
     }
   }
@@ -434,7 +841,11 @@ class AuthService {
     try {
       const response = await fetch('/api/auth/forgot-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
         body: JSON.stringify({ role, email }),
       });
 
@@ -469,7 +880,11 @@ class AuthService {
     try {
       const response = await fetch('/api/auth/verify-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
         body: JSON.stringify({ email, code }),
       });
 
@@ -504,7 +919,11 @@ class AuthService {
     try {
       const response = await fetch('/api/auth/reset-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
         body: JSON.stringify({ email, newPassword }),
       });
 

@@ -25,6 +25,7 @@ export interface AuthUser {
   patient_id?: string;
   doctor_id?: string;
   staff_id?: string;
+  phone?: string;
   specialty?: string;
   department?: string;
 }
@@ -119,6 +120,31 @@ export interface PasswordStrength {
   hasSpecialChar: boolean;
 }
 
+export type RegistrationDiagnosticCategory =
+  | 'validation'
+  | 'conflict'
+  | 'auth_policy'
+  | 'oauth_session'
+  | 'server_config'
+  | 'database'
+  | 'network';
+
+export interface RegistrationDiagnostic {
+  code: string;
+  title: string;
+  reason: string;
+  resolutionSteps: string[];
+  category: RegistrationDiagnosticCategory;
+  fieldErrors?: Record<string, string>;
+  suggestedActions?: Array<'sign_in' | 'reset_password' | 'restart_google_oauth' | 'retry'>;
+  adminDetails?: {
+    summary: string;
+    missingEnvVars?: string[];
+    technicalCode?: string;
+    checklist: string[];
+  };
+}
+
 export interface AuthResponse {
   success: boolean;
   message: string;
@@ -139,6 +165,8 @@ export interface AuthResponse {
   expiresAt?: number;
   expiresIn?: number;
   errors?: Record<string, string>;
+  diagnostic?: RegistrationDiagnostic;
+  statusCode?: number;
   targetEndpoint?: string;
 }
 
