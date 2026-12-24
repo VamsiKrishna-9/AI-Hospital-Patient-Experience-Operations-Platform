@@ -64,10 +64,13 @@ export const MEDICAL_SPECIALTIES = [
 ];
 
 /**
- * Fallback timezone when process.env.HOSPITAL_TIMEZONE is unset.
- * Preserves backward compatibility with prior California deployments.
+ * Authoritative fallback timezone when process.env.HOSPITAL_TIMEZONE is unset.
+ * Matches the hospital's operational timezone (Asia/Kolkata, IST / UTC+5:30).
  */
-export const DEFAULT_HOSPITAL_TIMEZONE = 'America/Los_Angeles';
+export const DEFAULT_HOSPITAL_TIMEZONE = 'Asia/Kolkata';
+
+export const PAST_APPOINTMENT_ERROR_MESSAGE =
+  'This appointment time has already passed. Please select a future time.';
 
 /**
  * Validates an IANA timezone identifier using ECMA-402 Intl.DateTimeFormat.
@@ -86,8 +89,8 @@ export function isValidTimezone(tz?: string | null): boolean {
 
 /**
  * Resolves the authoritative hospital timezone from process.env.HOSPITAL_TIMEZONE.
- * - If unset: returns the approved backward-compatible fallback ('America/Los_Angeles').
- * - If set and valid: returns the configured timezone (e.g. 'Asia/Kolkata').
+ * - If unset: returns 'Asia/Kolkata'.
+ * - If set and valid: returns the configured IANA timezone.
  * - If set and invalid: throws a clear server configuration Error rather than silently defaulting.
  */
 export function getHospitalTimezone(): string {
@@ -172,7 +175,7 @@ export function validateAppointmentDate(
   if (dateStr < hospitalNow.dateStr) {
     return {
       valid: false,
-      message: `Appointments cannot be scheduled for past dates. Today is ${hospitalNow.dateStr}.`,
+      message: `${PAST_APPOINTMENT_ERROR_MESSAGE} Today is ${hospitalNow.dateStr}.`,
     };
   }
 
@@ -180,42 +183,208 @@ export function validateAppointmentDate(
 }
 
 /**
+ * Authoritative timezone-aware date+time check.
+ * Rejects any requested appointment datetime that is earlier than OR equal to the current hospital local datetime.
+ */
+export function validateFutureAppointmentDateTime(
+  dateStr: string,
+  rawTime: string,
+  hospitalTz?: string,
+  referenceDate: Date = new Date()
+): { valid: boolean; normalizedTime: string; isPast: boolean; message?: string } {
+  const dateCheck = validateAppointmentDate(dateStr, hospitalTz, referenceDate);
+  if (!dateCheck.valid) {
+    return {
+      valid: false,
+      normalizedTime: '',
+      isPast: Boolean(dateCheck.message?.includes('already passed')),
+      message: dateCheck.message,
+    };
+  }
+
+  if (!rawTime || typeof rawTime !== 'string') {
+    return {
+      valid: false,
+      normalizedTime: '',
+      isPast: false,
+      message: 'Appointment time is required.',
+    };
+  }
+
+  const trimmed = rawTime.trim();
+  const normalizedTime = trimmed.length > 5 ? trimmed.slice(0, 5) : trimmed.padStart(5, '0');
+  if (!/^\d{2}:\d{2}$/.test(normalizedTime)) {
+    return {
+      valid: false,
+      normalizedTime: '',
+      isPast: false,
+      message: 'Appointment time must be a valid time in HH:MM format.',
+    };
+  }
+
+  const [slotH, slotM] = normalizedTime.split(':').map(Number);
+  if (slotH < 0 || slotH > 23 || slotM < 0 || slotM > 59) {
+    return {
+      valid: false,
+      normalizedTime: '',
+      isPast: false,
+      message: 'Appointment time must be between 00:00 and 23:59.',
+    };
+  }
+
+  const hospitalNow = getHospitalLocalDateTime(hospitalTz, referenceDate);
+  const [nowH, nowM] = hospitalNow.timeStr.split(':').map(Number);
+
+  // Reject past dates or same-day times earlier than OR equal to current hospital local time
+  if (dateStr < hospitalNow.dateStr) {
+    return {
+      valid: false,
+      normalizedTime,
+      isPast: true,
+      message: `${PAST_APPOINTMENT_ERROR_MESSAGE} Today is ${hospitalNow.dateStr}.`,
+    };
+  }
+  if (dateStr === hospitalNow.dateStr && slotH * 60 + slotM <= nowH * 60 + nowM) {
+    return {
+      valid: false,
+      normalizedTime,
+      isPast: true,
+      message: PAST_APPOINTMENT_ERROR_MESSAGE,
+    };
+  }
+
+  return { valid: true, normalizedTime, isPast: false };
+}
+
+/**
  * Validates appointment time slot.
- * Rejects times outside clinic operating slots, and checks that today's slots have not already passed.
+ * Checks past/current datetime FIRST so past slots like 10:00 AM or 2:59 PM always
+ * return a clear past-time rejection message, then verifies clinic operating slots.
  */
 export function validateAppointmentTimeSlot(
   rawTime: string,
   dateStr: string,
   hospitalTz?: string,
   referenceDate: Date = new Date()
-): { valid: boolean; normalizedTime: string; message?: string } {
-  if (!rawTime) {
-    return { valid: false, normalizedTime: '', message: 'Appointment time is required.' };
+): { valid: boolean; normalizedTime: string; isPast?: boolean; message?: string } {
+  const futureCheck = validateFutureAppointmentDateTime(dateStr, rawTime, hospitalTz, referenceDate);
+  if (!futureCheck.valid) {
+    return futureCheck;
   }
 
-  const normalizedTime = rawTime.length > 5 ? rawTime.slice(0, 5) : rawTime.padStart(5, '0');
+  const normalizedTime = futureCheck.normalizedTime;
   if (!STANDARD_CLINIC_SLOTS.includes(normalizedTime)) {
     return {
       valid: false,
       normalizedTime,
+      isPast: false,
       message: `Selected appointment time (${normalizedTime}) is outside clinic operating slots. Available slots: ${STANDARD_CLINIC_SLOTS.join(', ')}.`,
     };
   }
 
-  const hospitalNow = getHospitalLocalDateTime(hospitalTz, referenceDate);
-  if (dateStr === hospitalNow.dateStr) {
-    const [slotH, slotM] = normalizedTime.split(':').map(Number);
-    const [nowH, nowM] = hospitalNow.timeStr.split(':').map(Number);
-    if (slotH * 60 + slotM <= nowH * 60 + nowM) {
+  return { valid: true, normalizedTime, isPast: false };
+}
+
+const DAY_INDEX: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function parseShortTimeMinutes(token: string): number | null {
+  const m = token.trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i);
+  if (!m) return null;
+  let h = Number(m[1]);
+  const min = m[2] ? Number(m[2]) : 0;
+  const meridiem = m[3].toLowerCase();
+  if (h < 1 || h > 12 || min < 0 || min > 59) return null;
+  if (meridiem === 'pm' && h < 12) h += 12;
+  if (meridiem === 'am' && h === 12) h = 0;
+  return h * 60 + min;
+}
+
+/**
+ * Validates requested date and time against a doctor's actual availability_schedule string
+ * from public.silver_doctors (e.g., "Mon-Fri 9AM-1PM", "Tue-Sat 10AM-3PM",
+ * "Mon-Fri 2PM-6PM", "Mon-Sat 4PM-8PM", "Weekends Only", "24x7 On Call", "Anytime",
+ * "Mon-Fri: 9:00 AM - 5:00 PM").
+ */
+export function validateDoctorWorkingHours(
+  availabilitySchedule: string | null | undefined,
+  dateStr: string,
+  normalizedTime: string
+): { valid: boolean; message?: string } {
+  const raw = typeof availabilitySchedule === 'string' ? availabilitySchedule.trim() : '';
+  if (!raw || /^\*+$/.test(raw)) {
+    return { valid: true };
+  }
+
+  const lower = raw.toLowerCase();
+  if (lower.includes('24x7') || lower.includes('24/7') || lower === 'anytime') {
+    return { valid: true };
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !/^\d{2}:\d{2}$/.test(normalizedTime)) {
+    return { valid: true };
+  }
+
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0=Sun..6=Sat
+  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const [slotH, slotM] = normalizedTime.split(':').map(Number);
+  const slotMinutes = slotH * 60 + slotM;
+
+  if (lower.includes('weekends only')) {
+    if (dayOfWeek !== 0 && dayOfWeek !== 6) {
       return {
         valid: false,
-        normalizedTime,
-        message: `Appointment time ${normalizedTime} has already passed for today. Please select a future time slot.`,
+        message: `This doctor is available on weekends only (${raw}). ${dateStr} is a ${dayNames[dayOfWeek]}. Please pick a Saturday/Sunday or another doctor.`,
+      };
+    }
+    return { valid: true };
+  }
+
+  // Check day range e.g. "Mon-Fri", "Tue-Sat", "Mon-Sat"
+  const dayRangeMatch = raw.match(/\b(sun|mon|tue|wed|thu|fri|sat)\s*-\s*(sun|mon|tue|wed|thu|fri|sat)\b/i);
+  if (dayRangeMatch) {
+    const startDay = DAY_INDEX[dayRangeMatch[1].toLowerCase()];
+    const endDay = DAY_INDEX[dayRangeMatch[2].toLowerCase()];
+    const inRange =
+      startDay <= endDay
+        ? dayOfWeek >= startDay && dayOfWeek <= endDay
+        : dayOfWeek >= startDay || dayOfWeek <= endDay;
+
+    if (!inRange) {
+      return {
+        valid: false,
+        message: `This doctor works ${raw} and is not available on ${dayNames[dayOfWeek]} (${dateStr}). Please select a different date or doctor.`,
       };
     }
   }
 
-  return { valid: true, normalizedTime };
+  // Check time window e.g. "9AM-1PM", "9:00 AM - 5:00 PM", "4PM-8PM"
+  const timeRangeMatch = raw.match(
+    /(\d{1,2}(?::\d{2})?\s*(?:am|pm))\s*-\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm))/i
+  );
+  if (timeRangeMatch) {
+    const startMin = parseShortTimeMinutes(timeRangeMatch[1]);
+    const endMin = parseShortTimeMinutes(timeRangeMatch[2]);
+    if (startMin !== null && endMin !== null) {
+      // Slot must start at or after shift start and strictly before shift end
+      if (slotMinutes < startMin || slotMinutes >= endMin) {
+        return {
+          valid: false,
+          message: `Requested time ${normalizedTime} is outside this doctor's working hours (${raw}). Please choose a time within their schedule.`,
+        };
+      }
+    }
+  }
+
+  return { valid: true };
 }
 
 /**

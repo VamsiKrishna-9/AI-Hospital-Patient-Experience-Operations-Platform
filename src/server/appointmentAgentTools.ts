@@ -12,11 +12,14 @@ import {
 } from './supabase';
 import {
   ALLOWED_CONSULTATION_TYPES,
+  DEFAULT_HOSPITAL_TIMEZONE,
+  PAST_APPOINTMENT_ERROR_MESSAGE,
   STANDARD_CLINIC_SLOTS,
   getHospitalLocalDateTime,
   getHospitalTimezone,
   validateAppointmentDate,
   validateAppointmentTimeSlot,
+  validateDoctorWorkingHours,
 } from './bookingValidation';
 import { upsertAppointmentNotification } from './appointmentNotifications';
 
@@ -469,11 +472,21 @@ export async function searchDoctors(args: {
   }
 }
 
-export async function checkAvailability(args: {
-  doctor_id?: string;
-  appointment_date?: string;
-  preferred_time?: string;
-}): Promise<ToolExecutionResult> {
+export interface AppointmentToolRuntimeOptions {
+  /** Optional clock override for deterministic automated testing. */
+  referenceDate?: Date;
+  /** Optional Supabase admin client override for isolated automated testing. */
+  adminClient?: any;
+}
+
+export async function checkAvailability(
+  args: {
+    doctor_id?: string;
+    appointment_date?: string;
+    preferred_time?: string;
+  },
+  options?: AppointmentToolRuntimeOptions
+): Promise<ToolExecutionResult> {
   const doctorId = typeof args.doctor_id === 'string' ? args.doctor_id.trim() : '';
   const dateStr = typeof args.appointment_date === 'string' ? args.appointment_date.trim() : '';
   const rawPreferredTime =
@@ -492,7 +505,7 @@ export async function checkAvailability(args: {
   let hospitalNow: { dateStr: string; timeStr: string };
   try {
     tz = getHospitalTimezone();
-    hospitalNow = getHospitalLocalDateTime(tz);
+    hospitalNow = getHospitalLocalDateTime(tz, options?.referenceDate);
   } catch (err) {
     return {
       ok: false,
@@ -502,7 +515,7 @@ export async function checkAvailability(args: {
     };
   }
 
-  const dateValidation = validateAppointmentDate(dateStr, tz);
+  const dateValidation = validateAppointmentDate(dateStr, tz, options?.referenceDate);
   if (!dateValidation.valid) {
     return {
       ok: false,
@@ -512,7 +525,7 @@ export async function checkAvailability(args: {
     };
   }
 
-  const admin = getSupabaseAdmin();
+  const admin = options?.adminClient ?? getSupabaseAdmin();
   if (!admin) {
     return {
       ok: false,
@@ -597,6 +610,11 @@ export async function checkAvailability(args: {
           continue;
         }
       }
+      const hoursCheck = validateDoctorWorkingHours(doctor.availability_schedule, dateStr, slot);
+      if (!hoursCheck.valid) {
+        unavailableSlots.push({ time: slot, reason: 'outside_doctor_hours' });
+        continue;
+      }
       availableSlots.push(slot);
     }
 
@@ -610,13 +628,29 @@ export async function checkAvailability(args: {
           reason: `Could not parse "${rawPreferredTime}" as a valid time. Please use HH:MM (24-hour) or e.g. 10:00 AM / 2:30 PM.`,
         };
       } else {
-        const slotValidation = validateAppointmentTimeSlot(normalized, dateStr, tz);
+        const slotValidation = validateAppointmentTimeSlot(
+          normalized,
+          dateStr,
+          tz,
+          options?.referenceDate
+        );
+        const hoursCheck = slotValidation.valid
+          ? validateDoctorWorkingHours(doctor.availability_schedule, dateStr, normalized)
+          : { valid: true };
         if (!slotValidation.valid) {
           preferredSlotCheck = {
             requested: rawPreferredTime,
             normalized_time: normalized,
             available: false,
+            is_past: Boolean(slotValidation.isPast),
             reason: slotValidation.message,
+          };
+        } else if (!hoursCheck.valid) {
+          preferredSlotCheck = {
+            requested: rawPreferredTime,
+            normalized_time: normalized,
+            available: false,
+            reason: hoursCheck.message,
           };
         } else if (bookedSet.has(normalized)) {
           preferredSlotCheck = {
@@ -678,7 +712,8 @@ export async function bookAppointment(
     notes?: string;
     contact_number?: string;
     patient_name?: string;
-  }
+  },
+  options?: AppointmentToolRuntimeOptions
 ): Promise<ToolExecutionResult> {
   if (!auth.valid || !auth.userId) {
     return {
@@ -750,7 +785,7 @@ export async function bookAppointment(
     };
   }
 
-  const dateValidation = validateAppointmentDate(dateStr, tz);
+  const dateValidation = validateAppointmentDate(dateStr, tz, options?.referenceDate);
   if (!dateValidation.valid) {
     return {
       ok: false,
@@ -770,7 +805,13 @@ export async function bookAppointment(
     };
   }
 
-  const slotValidation = validateAppointmentTimeSlot(normalizedTime, dateStr, tz);
+  // Server-side timezone-aware past/current datetime check runs BEFORE any DB query or insert.
+  const slotValidation = validateAppointmentTimeSlot(
+    normalizedTime,
+    dateStr,
+    tz,
+    options?.referenceDate
+  );
   if (!slotValidation.valid) {
     return {
       ok: false,
@@ -780,7 +821,7 @@ export async function bookAppointment(
     };
   }
 
-  const admin = getSupabaseAdmin();
+  const admin = options?.adminClient ?? getSupabaseAdmin();
   if (!admin) {
     return {
       ok: false,
@@ -791,10 +832,12 @@ export async function bookAppointment(
   }
 
   try {
-    // 1. Verify doctor exists and is active in public.silver_doctors
+    // 1. Verify doctor exists, is active, and works at the requested date/time in public.silver_doctors
     const { data: doctor, error: docErr } = await admin
       .from('silver_doctors')
-      .select('doctor_id, doctor_name, specialty, hospital_branch, consultation_fee, is_active')
+      .select(
+        'doctor_id, doctor_name, specialty, hospital_branch, consultation_fee, availability_schedule, is_active'
+      )
       .eq('doctor_id', doctorId)
       .maybeSingle();
 
@@ -820,6 +863,22 @@ export async function bookAppointment(
         statusCode: 400,
         tool: 'book_appointment',
         error: `${doctor.doctor_name || doctorId} is currently not accepting appointments.`,
+      };
+    }
+
+    const workingHoursCheck = validateDoctorWorkingHours(
+      doctor.availability_schedule,
+      dateStr,
+      normalizedTime
+    );
+    if (!workingHoursCheck.valid) {
+      return {
+        ok: false,
+        statusCode: 400,
+        tool: 'book_appointment',
+        error:
+          workingHoursCheck.message ||
+          `${doctor.doctor_name} is not available at ${normalizedTime} on ${dateStr}.`,
       };
     }
 
@@ -910,10 +969,20 @@ export async function bookAppointment(
 
     if (insertErr) {
       console.error('[MediAI][AppointmentAgentTools] bookAppointment insert error:', insertErr);
+      const errMsg = String(insertErr.message || '');
+      const lowerMsg = errMsg.toLowerCase();
+      if (lowerMsg.includes('already passed') || lowerMsg.includes('past appointment')) {
+        return {
+          ok: false,
+          statusCode: 400,
+          tool: 'book_appointment',
+          error: PAST_APPOINTMENT_ERROR_MESSAGE,
+        };
+      }
       if (
         insertErr.code === '23505' ||
-        String(insertErr.message || '').toLowerCase().includes('already has an active appointment') ||
-        String(insertErr.message || '').toLowerCase().includes('duplicate')
+        lowerMsg.includes('already has an active appointment') ||
+        lowerMsg.includes('duplicate')
       ) {
         return {
           ok: false,
@@ -926,7 +995,7 @@ export async function bookAppointment(
         ok: false,
         statusCode: 400,
         tool: 'book_appointment',
-        error: `Failed to save appointment in database: ${redactSensitiveText(insertErr.message)}`,
+        error: `Failed to save appointment in database: ${redactSensitiveText(errMsg)}`,
       };
     }
 
@@ -1108,7 +1177,8 @@ export async function listPatientAppointments(
 export async function executeAppointmentTool(
   toolName: string,
   rawArgs: Record<string, unknown> | undefined,
-  auth: VerifiedAppointmentAuth
+  auth: VerifiedAppointmentAuth,
+  options?: AppointmentToolRuntimeOptions
 ): Promise<ToolExecutionResult> {
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
   switch (toolName) {
@@ -1120,27 +1190,34 @@ export async function executeAppointmentTool(
         limit: typeof args.limit === 'number' ? args.limit : undefined,
       });
     case 'check_availability':
-      return checkAvailability({
-        doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
-        appointment_date:
-          typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
-        preferred_time: typeof args.preferred_time === 'string' ? args.preferred_time : undefined,
-      });
+      return checkAvailability(
+        {
+          doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
+          appointment_date:
+            typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
+          preferred_time: typeof args.preferred_time === 'string' ? args.preferred_time : undefined,
+        },
+        options
+      );
     case 'book_appointment':
-      return bookAppointment(auth, {
-        doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
-        appointment_date:
-          typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
-        appointment_time:
-          typeof args.appointment_time === 'string' ? args.appointment_time : undefined,
-        reason: typeof args.reason === 'string' ? args.reason : undefined,
-        symptoms: typeof args.symptoms === 'string' ? args.symptoms : undefined,
-        consultation_type:
-          typeof args.consultation_type === 'string' ? args.consultation_type : undefined,
-        notes: typeof args.notes === 'string' ? args.notes : undefined,
-        contact_number: typeof args.contact_number === 'string' ? args.contact_number : undefined,
-        patient_name: typeof args.patient_name === 'string' ? args.patient_name : undefined,
-      });
+      return bookAppointment(
+        auth,
+        {
+          doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
+          appointment_date:
+            typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
+          appointment_time:
+            typeof args.appointment_time === 'string' ? args.appointment_time : undefined,
+          reason: typeof args.reason === 'string' ? args.reason : undefined,
+          symptoms: typeof args.symptoms === 'string' ? args.symptoms : undefined,
+          consultation_type:
+            typeof args.consultation_type === 'string' ? args.consultation_type : undefined,
+          notes: typeof args.notes === 'string' ? args.notes : undefined,
+          contact_number: typeof args.contact_number === 'string' ? args.contact_number : undefined,
+          patient_name: typeof args.patient_name === 'string' ? args.patient_name : undefined,
+        },
+        options
+      );
     case 'list_my_appointments':
       return listPatientAppointments(auth);
     default:
@@ -1372,7 +1449,7 @@ export function buildAppointmentAgentSystemInstruction(options: {
   languageLabel?: string;
   auth: VerifiedAppointmentAuth;
 }): string {
-  let tz = 'America/Los_Angeles';
+  let tz = DEFAULT_HOSPITAL_TIMEZONE;
   let todayDate = '';
   let currentTime = '';
   try {
@@ -1381,9 +1458,9 @@ export function buildAppointmentAgentSystemInstruction(options: {
     todayDate = local.dateStr;
     currentTime = local.timeStr;
   } catch {
-    const now = new Date();
-    todayDate = now.toISOString().slice(0, 10);
-    currentTime = now.toISOString().slice(11, 16);
+    const local = getHospitalLocalDateTime(DEFAULT_HOSPITAL_TIMEZONE);
+    todayDate = local.dateStr;
+    currentTime = local.timeStr;
   }
 
   const modeLines =
@@ -1431,9 +1508,12 @@ export function buildAppointmentAgentSystemInstruction(options: {
     `5. Call "book_appointment" ONLY after explicit confirmation. Report the returned appointment_id, doctor name, date, time, hospital branch, and status.`,
     `6. Use "list_my_appointments" whenever the patient asks to check their existing or upcoming appointments.`,
     ``,
-    `STRICT HONESTY RULES:`,
+    `STRICT HONESTY & PAST-TIME SAFETY RULES:`,
+    `- Current hospital time is ${todayDate} ${currentTime} (${tz}). NEVER confirm, book, or imply availability for any date/time earlier than or equal to ${todayDate} ${currentTime} (${tz}).`,
+    `- ALWAYS rely on "check_availability" and "book_appointment" server validation to decide whether a slot is in the future, within the doctor's working hours, and open.`,
+    `- If a requested time is rejected because it has already passed, tell the patient clearly: "${PAST_APPOINTMENT_ERROR_MESSAGE}" and ask them to pick a future available slot from check_availability.`,
     `- NEVER invent or guess doctor names, doctor IDs, available time slots, consultation fees, or appointment IDs.`,
     `- NEVER say an appointment is booked, confirmed, or saved unless "book_appointment" returned ok=true with verified_in_database=true and a real appointment_id.`,
-    `- If any tool returns an error or conflict (e.g., slot already booked, doctor not found, database error), explain the exact problem plainly and offer concrete next steps (such as another open slot from check_availability).`,
+    `- If any tool returns an error or conflict (e.g., past time, outside doctor working hours, slot already booked, doctor not found, database error), explain the exact problem plainly and offer concrete next steps (such as another open future slot from check_availability).`,
   ].join('\n');
 }
