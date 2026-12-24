@@ -12,16 +12,20 @@ import {
 } from './supabase';
 import {
   ALLOWED_CONSULTATION_TYPES,
+  DEFAULT_HOSPITAL_TIMEZONE,
+  PAST_APPOINTMENT_ERROR_MESSAGE,
   STANDARD_CLINIC_SLOTS,
   getHospitalLocalDateTime,
   getHospitalTimezone,
   validateAppointmentDate,
   validateAppointmentTimeSlot,
+  validateDoctorWorkingHours,
 } from './bookingValidation';
 import { upsertAppointmentNotification } from './appointmentNotifications';
 
 const BASE64URL_SEGMENT_REGEX = /^[A-Za-z0-9_-]+$/;
 const ACTIVE_APPOINTMENT_STATUSES = ['Scheduled', 'Confirmed'];
+const CANCELLABLE_APPOINTMENT_STATUSES = ['Scheduled', 'Confirmed', 'scheduled', 'confirmed'];
 
 export interface VerifiedAppointmentAuth {
   valid: boolean;
@@ -55,6 +59,7 @@ export interface ToolExecutionResult {
   data?: Record<string, unknown>;
   error?: string;
   bookedAppointment?: Record<string, unknown>;
+  cancelledAppointment?: Record<string, unknown>;
 }
 
 const SPECIALTY_SYNONYM_GROUPS: string[][] = [
@@ -469,11 +474,21 @@ export async function searchDoctors(args: {
   }
 }
 
-export async function checkAvailability(args: {
-  doctor_id?: string;
-  appointment_date?: string;
-  preferred_time?: string;
-}): Promise<ToolExecutionResult> {
+export interface AppointmentToolRuntimeOptions {
+  /** Optional clock override for deterministic automated testing. */
+  referenceDate?: Date;
+  /** Optional Supabase admin client override for isolated automated testing. */
+  adminClient?: any;
+}
+
+export async function checkAvailability(
+  args: {
+    doctor_id?: string;
+    appointment_date?: string;
+    preferred_time?: string;
+  },
+  options?: AppointmentToolRuntimeOptions
+): Promise<ToolExecutionResult> {
   const doctorId = typeof args.doctor_id === 'string' ? args.doctor_id.trim() : '';
   const dateStr = typeof args.appointment_date === 'string' ? args.appointment_date.trim() : '';
   const rawPreferredTime =
@@ -492,7 +507,7 @@ export async function checkAvailability(args: {
   let hospitalNow: { dateStr: string; timeStr: string };
   try {
     tz = getHospitalTimezone();
-    hospitalNow = getHospitalLocalDateTime(tz);
+    hospitalNow = getHospitalLocalDateTime(tz, options?.referenceDate);
   } catch (err) {
     return {
       ok: false,
@@ -502,7 +517,7 @@ export async function checkAvailability(args: {
     };
   }
 
-  const dateValidation = validateAppointmentDate(dateStr, tz);
+  const dateValidation = validateAppointmentDate(dateStr, tz, options?.referenceDate);
   if (!dateValidation.valid) {
     return {
       ok: false,
@@ -512,7 +527,7 @@ export async function checkAvailability(args: {
     };
   }
 
-  const admin = getSupabaseAdmin();
+  const admin = options?.adminClient ?? getSupabaseAdmin();
   if (!admin) {
     return {
       ok: false,
@@ -597,6 +612,11 @@ export async function checkAvailability(args: {
           continue;
         }
       }
+      const hoursCheck = validateDoctorWorkingHours(doctor.availability_schedule, dateStr, slot);
+      if (!hoursCheck.valid) {
+        unavailableSlots.push({ time: slot, reason: 'outside_doctor_hours' });
+        continue;
+      }
       availableSlots.push(slot);
     }
 
@@ -610,13 +630,29 @@ export async function checkAvailability(args: {
           reason: `Could not parse "${rawPreferredTime}" as a valid time. Please use HH:MM (24-hour) or e.g. 10:00 AM / 2:30 PM.`,
         };
       } else {
-        const slotValidation = validateAppointmentTimeSlot(normalized, dateStr, tz);
+        const slotValidation = validateAppointmentTimeSlot(
+          normalized,
+          dateStr,
+          tz,
+          options?.referenceDate
+        );
+        const hoursCheck = slotValidation.valid
+          ? validateDoctorWorkingHours(doctor.availability_schedule, dateStr, normalized)
+          : { valid: true };
         if (!slotValidation.valid) {
           preferredSlotCheck = {
             requested: rawPreferredTime,
             normalized_time: normalized,
             available: false,
+            is_past: Boolean(slotValidation.isPast),
             reason: slotValidation.message,
+          };
+        } else if (!hoursCheck.valid) {
+          preferredSlotCheck = {
+            requested: rawPreferredTime,
+            normalized_time: normalized,
+            available: false,
+            reason: hoursCheck.message,
           };
         } else if (bookedSet.has(normalized)) {
           preferredSlotCheck = {
@@ -678,7 +714,8 @@ export async function bookAppointment(
     notes?: string;
     contact_number?: string;
     patient_name?: string;
-  }
+  },
+  options?: AppointmentToolRuntimeOptions
 ): Promise<ToolExecutionResult> {
   if (!auth.valid || !auth.userId) {
     return {
@@ -750,7 +787,7 @@ export async function bookAppointment(
     };
   }
 
-  const dateValidation = validateAppointmentDate(dateStr, tz);
+  const dateValidation = validateAppointmentDate(dateStr, tz, options?.referenceDate);
   if (!dateValidation.valid) {
     return {
       ok: false,
@@ -770,7 +807,13 @@ export async function bookAppointment(
     };
   }
 
-  const slotValidation = validateAppointmentTimeSlot(normalizedTime, dateStr, tz);
+  // Server-side timezone-aware past/current datetime check runs BEFORE any DB query or insert.
+  const slotValidation = validateAppointmentTimeSlot(
+    normalizedTime,
+    dateStr,
+    tz,
+    options?.referenceDate
+  );
   if (!slotValidation.valid) {
     return {
       ok: false,
@@ -780,7 +823,7 @@ export async function bookAppointment(
     };
   }
 
-  const admin = getSupabaseAdmin();
+  const admin = options?.adminClient ?? getSupabaseAdmin();
   if (!admin) {
     return {
       ok: false,
@@ -791,10 +834,12 @@ export async function bookAppointment(
   }
 
   try {
-    // 1. Verify doctor exists and is active in public.silver_doctors
+    // 1. Verify doctor exists, is active, and works at the requested date/time in public.silver_doctors
     const { data: doctor, error: docErr } = await admin
       .from('silver_doctors')
-      .select('doctor_id, doctor_name, specialty, hospital_branch, consultation_fee, is_active')
+      .select(
+        'doctor_id, doctor_name, specialty, hospital_branch, consultation_fee, availability_schedule, is_active'
+      )
       .eq('doctor_id', doctorId)
       .maybeSingle();
 
@@ -820,6 +865,22 @@ export async function bookAppointment(
         statusCode: 400,
         tool: 'book_appointment',
         error: `${doctor.doctor_name || doctorId} is currently not accepting appointments.`,
+      };
+    }
+
+    const workingHoursCheck = validateDoctorWorkingHours(
+      doctor.availability_schedule,
+      dateStr,
+      normalizedTime
+    );
+    if (!workingHoursCheck.valid) {
+      return {
+        ok: false,
+        statusCode: 400,
+        tool: 'book_appointment',
+        error:
+          workingHoursCheck.message ||
+          `${doctor.doctor_name} is not available at ${normalizedTime} on ${dateStr}.`,
       };
     }
 
@@ -910,10 +971,20 @@ export async function bookAppointment(
 
     if (insertErr) {
       console.error('[MediAI][AppointmentAgentTools] bookAppointment insert error:', insertErr);
+      const errMsg = String(insertErr.message || '');
+      const lowerMsg = errMsg.toLowerCase();
+      if (lowerMsg.includes('already passed') || lowerMsg.includes('past appointment')) {
+        return {
+          ok: false,
+          statusCode: 400,
+          tool: 'book_appointment',
+          error: PAST_APPOINTMENT_ERROR_MESSAGE,
+        };
+      }
       if (
         insertErr.code === '23505' ||
-        String(insertErr.message || '').toLowerCase().includes('already has an active appointment') ||
-        String(insertErr.message || '').toLowerCase().includes('duplicate')
+        lowerMsg.includes('already has an active appointment') ||
+        lowerMsg.includes('duplicate')
       ) {
         return {
           ok: false,
@@ -926,7 +997,7 @@ export async function bookAppointment(
         ok: false,
         statusCode: 400,
         tool: 'book_appointment',
-        error: `Failed to save appointment in database: ${redactSensitiveText(insertErr.message)}`,
+        error: `Failed to save appointment in database: ${redactSensitiveText(errMsg)}`,
       };
     }
 
@@ -1009,8 +1080,32 @@ export async function bookAppointment(
   }
 }
 
+function normalizeDoctorNameQuery(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^(dr\.?|doctor)\s+/i, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function doctorNameMatches(candidateName: string, requestedName: string): boolean {
+  const reqNorm = normalizeDoctorNameQuery(requestedName);
+  if (!reqNorm) return true;
+  const candNorm = normalizeDoctorNameQuery(candidateName);
+  if (!candNorm) return false;
+  if (candNorm === reqNorm || candNorm.includes(reqNorm) || reqNorm.includes(candNorm)) {
+    return true;
+  }
+  const reqTokens = reqNorm.split(' ').filter((t) => t.length >= 2);
+  if (reqTokens.length === 0) return false;
+  return reqTokens.every((tok) => candNorm.includes(tok));
+}
+
 export async function listPatientAppointments(
-  auth: VerifiedAppointmentAuth
+  auth: VerifiedAppointmentAuth,
+  options?: AppointmentToolRuntimeOptions
 ): Promise<ToolExecutionResult> {
   if (!auth.valid || !auth.patientId) {
     return {
@@ -1021,7 +1116,7 @@ export async function listPatientAppointments(
     };
   }
 
-  const admin = getSupabaseAdmin();
+  const admin = options?.adminClient ?? getSupabaseAdmin();
   if (!admin) {
     return {
       ok: false,
@@ -1040,7 +1135,7 @@ export async function listPatientAppointments(
       .eq('patient_id', auth.patientId)
       .order('appointment_date', { ascending: false })
       .order('appointment_time', { ascending: false })
-      .limit(10);
+      .limit(25);
 
     if (error) {
       return {
@@ -1071,6 +1166,8 @@ export async function listPatientAppointments(
 
     const formatted = appointments.map((a: any) => {
       const doc = doctorMap.get(a.doctor_id);
+      const statusStr = String(a.status || '');
+      const isCancellable = ['scheduled', 'confirmed'].includes(statusStr.trim().toLowerCase());
       return {
         appointment_id: a.appointment_id,
         doctor_id: a.doctor_id,
@@ -1080,7 +1177,8 @@ export async function listPatientAppointments(
         appointment_date: a.appointment_date,
         appointment_time: String(a.appointment_time || '').slice(0, 5),
         consultation_type: a.consultation_type,
-        status: a.status,
+        status: statusStr,
+        cancellable: isCancellable,
         reason: a.reason || a.symptoms || null,
       };
     });
@@ -1105,10 +1203,444 @@ export async function listPatientAppointments(
   }
 }
 
+export async function cancelAppointment(
+  auth: VerifiedAppointmentAuth,
+  args: {
+    appointment_id?: string;
+    doctor_name?: string;
+    appointment_date?: string;
+    appointment_time?: string;
+    reason?: string;
+    confirmed?: boolean;
+  },
+  options?: AppointmentToolRuntimeOptions
+): Promise<ToolExecutionResult> {
+  if (!auth.valid || !auth.userId) {
+    return {
+      ok: false,
+      statusCode: 401,
+      tool: 'cancel_appointment',
+      error: 'Authentication is required to cancel an appointment. Please sign in again.',
+    };
+  }
+
+  if (!auth.patientId) {
+    return {
+      ok: false,
+      statusCode: 403,
+      tool: 'cancel_appointment',
+      error:
+        'No verified patient record is linked to your account. Unable to look up or cancel appointments.',
+    };
+  }
+
+  const appointmentIdInput =
+    typeof args.appointment_id === 'string' ? args.appointment_id.trim() : '';
+  const doctorNameInput = typeof args.doctor_name === 'string' ? args.doctor_name.trim() : '';
+  const dateInput = typeof args.appointment_date === 'string' ? args.appointment_date.trim() : '';
+  const rawTimeInput =
+    typeof args.appointment_time === 'string' ? args.appointment_time.trim() : '';
+  const confirmed = args.confirmed === true;
+
+  let normalizedTimeFilter: string | null = null;
+  if (rawTimeInput) {
+    normalizedTimeFilter = normalizeTimeTo24Hour(rawTimeInput);
+    if (!normalizedTimeFilter) {
+      return {
+        ok: false,
+        statusCode: 400,
+        tool: 'cancel_appointment',
+        error: `Could not understand the appointment time "${rawTimeInput}". Please specify a valid time such as 10:00 AM or 14:30.`,
+      };
+    }
+  }
+
+  if (dateInput && !/^\d{4}-\d{2}-\d{2}$/.test(dateInput)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      tool: 'cancel_appointment',
+      error: 'Appointment date must be in YYYY-MM-DD format.',
+    };
+  }
+
+  const admin = options?.adminClient ?? getSupabaseAdmin();
+  if (!admin) {
+    return {
+      ok: false,
+      statusCode: 503,
+      tool: 'cancel_appointment',
+      error: 'Database unavailable: Supabase service role is not configured on the server.',
+    };
+  }
+
+  try {
+    // 1. If an explicit appointment_id is supplied, verify ownership strictly WITHOUT leaking other patients' data
+    if (appointmentIdInput) {
+      const { data: existing, error: fetchErr } = await admin
+        .from('silver_appointments')
+        .select(
+          'appointment_id, patient_id, doctor_id, appointment_date, appointment_time, consultation_type, status, reason, symptoms'
+        )
+        .eq('appointment_id', appointmentIdInput)
+        .maybeSingle();
+
+      if (fetchErr) {
+        return {
+          ok: false,
+          statusCode: 500,
+          tool: 'cancel_appointment',
+          error: `Unable to verify appointment: ${redactSensitiveText(fetchErr.message)}`,
+        };
+      }
+
+      if (!existing || existing.patient_id !== auth.patientId) {
+        return {
+          ok: false,
+          statusCode: existing ? 403 : 404,
+          tool: 'cancel_appointment',
+          error: existing
+            ? 'You do not have permission to cancel this appointment. Patients can only cancel their own appointments.'
+            : `Appointment "${appointmentIdInput}" was not found for your account.`,
+        };
+      }
+
+      const currentStatusNorm = String(existing.status || '').trim().toLowerCase();
+      if (currentStatusNorm === 'cancelled') {
+        return {
+          ok: false,
+          statusCode: 409,
+          tool: 'cancel_appointment',
+          error: `Appointment ${existing.appointment_id} is already cancelled.`,
+        };
+      }
+      if (!['scheduled', 'confirmed'].includes(currentStatusNorm)) {
+        return {
+          ok: false,
+          statusCode: 400,
+          tool: 'cancel_appointment',
+          error: `Appointment ${existing.appointment_id} has status "${existing.status}" and cannot be cancelled.`,
+        };
+      }
+
+      const { data: doctor } = await admin
+        .from('silver_doctors')
+        .select('doctor_id, doctor_name, specialty, hospital_branch')
+        .eq('doctor_id', existing.doctor_id)
+        .maybeSingle();
+
+      const summary = {
+        appointment_id: existing.appointment_id,
+        patient_id: auth.patientId,
+        doctor_id: existing.doctor_id,
+        doctor_name: doctor?.doctor_name || existing.doctor_id,
+        specialty: doctor?.specialty || null,
+        hospital_branch: doctor?.hospital_branch || 'MediAI Medical Center — Main Campus',
+        appointment_date: existing.appointment_date,
+        appointment_time: String(existing.appointment_time || '').slice(0, 5),
+        consultation_type: existing.consultation_type || 'In-Person',
+        status: existing.status,
+      };
+
+      // Confirmation gate: never mutate the DB unless the caller explicitly confirmed
+      if (!confirmed) {
+        return {
+          ok: true,
+          statusCode: 200,
+          tool: 'cancel_appointment',
+          data: {
+            cancelled: false,
+            needs_confirmation: true,
+            appointment: summary,
+            confirmation_question: 'Are you sure you want to cancel this appointment?',
+          },
+        };
+      }
+
+      return await performVerifiedCancellation(admin, auth.patientId, summary);
+    }
+
+    // 2. Otherwise resolve strictly within the authenticated patient's OWN appointments
+    const { data: rows, error: listErr } = await admin
+      .from('silver_appointments')
+      .select(
+        'appointment_id, patient_id, doctor_id, appointment_date, appointment_time, consultation_type, status, reason, symptoms'
+      )
+      .eq('patient_id', auth.patientId)
+      .order('appointment_date', { ascending: true })
+      .order('appointment_time', { ascending: true });
+
+    if (listErr) {
+      return {
+        ok: false,
+        statusCode: 500,
+        tool: 'cancel_appointment',
+        error: `Unable to load your appointments: ${redactSensitiveText(listErr.message)}`,
+      };
+    }
+
+    const ownAppointments = rows || [];
+    if (ownAppointments.length === 0) {
+      return {
+        ok: false,
+        statusCode: 404,
+        tool: 'cancel_appointment',
+        error: 'You do not have any appointments on file to cancel.',
+      };
+    }
+
+    const doctorIds = Array.from(
+      new Set(ownAppointments.map((a: any) => a.doctor_id).filter(Boolean))
+    );
+    const doctorMap = new Map<
+      string,
+      { doctor_name: string; specialty: string | null; hospital_branch: string | null }
+    >();
+    if (doctorIds.length > 0) {
+      const { data: doctors } = await admin
+        .from('silver_doctors')
+        .select('doctor_id, doctor_name, specialty, hospital_branch')
+        .in('doctor_id', doctorIds);
+      for (const d of doctors || []) {
+        doctorMap.set(d.doctor_id, {
+          doctor_name: d.doctor_name,
+          specialty: d.specialty || null,
+          hospital_branch: d.hospital_branch || null,
+        });
+      }
+    }
+
+    type CancelCandidate = {
+      appointment_id: string;
+      patient_id: string;
+      doctor_id: string;
+      doctor_name: string;
+      specialty: string | null;
+      hospital_branch: string;
+      appointment_date: string;
+      appointment_time: string;
+      consultation_type: string;
+      status: string;
+    };
+
+    const enriched: CancelCandidate[] = ownAppointments.map((a: any) => {
+      const doc = doctorMap.get(a.doctor_id);
+      return {
+        appointment_id: String(a.appointment_id),
+        patient_id: auth.patientId as string,
+        doctor_id: String(a.doctor_id),
+        doctor_name: doc?.doctor_name || String(a.doctor_id),
+        specialty: doc?.specialty || null,
+        hospital_branch: doc?.hospital_branch || 'MediAI Medical Center — Main Campus',
+        appointment_date: String(a.appointment_date || ''),
+        appointment_time: String(a.appointment_time || '').slice(0, 5),
+        consultation_type: String(a.consultation_type || 'In-Person'),
+        status: String(a.status || ''),
+      };
+    });
+
+    const matchesFilters = (apt: CancelCandidate): boolean => {
+      if (doctorNameInput && !doctorNameMatches(apt.doctor_name, doctorNameInput)) {
+        return false;
+      }
+      if (dateInput && apt.appointment_date !== dateInput) {
+        return false;
+      }
+      if (normalizedTimeFilter && apt.appointment_time !== normalizedTimeFilter) {
+        return false;
+      }
+      return true;
+    };
+
+    const allMatched = enriched.filter(matchesFilters);
+    const cancellableMatches = allMatched.filter((apt: CancelCandidate) =>
+      ['scheduled', 'confirmed'].includes(apt.status.trim().toLowerCase())
+    );
+
+    if (cancellableMatches.length === 0) {
+      if (allMatched.length > 0) {
+        const alreadyCancelled = allMatched.every(
+          (a: CancelCandidate) => a.status.trim().toLowerCase() === 'cancelled'
+        );
+        return {
+          ok: false,
+          statusCode: alreadyCancelled ? 409 : 400,
+          tool: 'cancel_appointment',
+          error: alreadyCancelled
+            ? `The matching appointment (${allMatched[0].appointment_id} with ${allMatched[0].doctor_name} on ${allMatched[0].appointment_date} at ${allMatched[0].appointment_time}) is already cancelled.`
+            : `The matching appointment (${allMatched[0].appointment_id}) has status "${allMatched[0].status}" and cannot be cancelled.`,
+        };
+      }
+
+      return {
+        ok: false,
+        statusCode: 404,
+        tool: 'cancel_appointment',
+        error:
+          'No active appointment matching those details was found for your account. Please ask me to list your appointments so you can choose the right one.',
+      };
+    }
+
+    if (cancellableMatches.length > 1) {
+      return {
+        ok: true,
+        statusCode: 200,
+        tool: 'cancel_appointment',
+        data: {
+          cancelled: false,
+          needs_clarification: true,
+          match_count: cancellableMatches.length,
+          matches: cancellableMatches,
+          message:
+            'Multiple active appointments match your request. Ask the patient which specific appointment (by doctor, date, time, or appointment ID) they want to cancel. Do not guess.',
+        },
+      };
+    }
+
+    const target = cancellableMatches[0];
+    if (!confirmed) {
+      return {
+        ok: true,
+        statusCode: 200,
+        tool: 'cancel_appointment',
+        data: {
+          cancelled: false,
+          needs_confirmation: true,
+          appointment: target,
+          confirmation_question: 'Are you sure you want to cancel this appointment?',
+        },
+      };
+    }
+
+    return await performVerifiedCancellation(admin, auth.patientId, target);
+  } catch (err) {
+    console.error('[MediAI][AppointmentAgentTools] cancelAppointment exception:', err);
+    return {
+      ok: false,
+      statusCode: 500,
+      tool: 'cancel_appointment',
+      error: `Unexpected error cancelling appointment: ${redactSensitiveText(err)}`,
+    };
+  }
+}
+
+async function performVerifiedCancellation(
+  admin: any,
+  patientId: string,
+  target: {
+    appointment_id: string;
+    patient_id: string;
+    doctor_id: string;
+    doctor_name: string;
+    specialty: string | null;
+    hospital_branch: string;
+    appointment_date: string;
+    appointment_time: string;
+    consultation_type: string;
+    status: string;
+  }
+): Promise<ToolExecutionResult> {
+  // Atomic guarded UPDATE (never DELETE). Protects ownership and prevents duplicate cancellations.
+  const { data: updated, error: updateErr } = await admin
+    .from('silver_appointments')
+    .update({ status: 'Cancelled' })
+    .eq('appointment_id', target.appointment_id)
+    .eq('patient_id', patientId)
+    .in('status', CANCELLABLE_APPOINTMENT_STATUSES)
+    .select(
+      'appointment_id, patient_id, doctor_id, appointment_date, appointment_time, consultation_type, status'
+    )
+    .maybeSingle();
+
+  if (updateErr) {
+    console.error('[MediAI][AppointmentAgentTools] cancelAppointment update error:', updateErr);
+    return {
+      ok: false,
+      statusCode: 500,
+      tool: 'cancel_appointment',
+      error: `Failed to cancel appointment in database: ${redactSensitiveText(updateErr.message)}`,
+    };
+  }
+
+  if (!updated?.appointment_id) {
+    return {
+      ok: false,
+      statusCode: 409,
+      tool: 'cancel_appointment',
+      error: `Appointment ${target.appointment_id} could not be cancelled because it was already cancelled or is no longer active.`,
+    };
+  }
+
+  // Read-back verification guarantees the DB status is persisted as 'Cancelled' before claiming success.
+  const { data: verifiedRow, error: verifyErr } = await admin
+    .from('silver_appointments')
+    .select(
+      'appointment_id, patient_id, doctor_id, appointment_date, appointment_time, consultation_type, status'
+    )
+    .eq('appointment_id', updated.appointment_id)
+    .eq('patient_id', patientId)
+    .maybeSingle();
+
+  if (
+    verifyErr ||
+    !verifiedRow?.appointment_id ||
+    String(verifiedRow.status || '').trim().toLowerCase() !== 'cancelled'
+  ) {
+    console.error(
+      '[MediAI][AppointmentAgentTools] cancelAppointment verification read failed:',
+      verifyErr
+    );
+    return {
+      ok: false,
+      statusCode: 500,
+      tool: 'cancel_appointment',
+      error:
+        'Cancellation could not be verified in the database. Please check My Appointments before retrying.',
+    };
+  }
+
+  const cancellation = {
+    appointment_id: verifiedRow.appointment_id,
+    patient_id: verifiedRow.patient_id,
+    doctor_id: target.doctor_id,
+    doctor_name: target.doctor_name,
+    specialty: target.specialty,
+    hospital_branch: target.hospital_branch,
+    appointment_date: verifiedRow.appointment_date,
+    appointment_time: String(verifiedRow.appointment_time || target.appointment_time).slice(0, 5),
+    consultation_type: verifiedRow.consultation_type || target.consultation_type,
+    status: verifiedRow.status,
+  };
+
+  await upsertAppointmentNotification(admin, {
+    patientId: verifiedRow.patient_id,
+    appointmentId: verifiedRow.appointment_id,
+    doctorName: target.doctor_name,
+    specialty: target.specialty,
+    appointmentDate: verifiedRow.appointment_date,
+    appointmentTime: cancellation.appointment_time,
+    status: verifiedRow.status,
+    eventKind: 'cancelled',
+  });
+
+  return {
+    ok: true,
+    statusCode: 200,
+    tool: 'cancel_appointment',
+    data: {
+      cancelled: true,
+      verified_in_database: true,
+      ...cancellation,
+    },
+    cancelledAppointment: cancellation,
+  };
+}
+
 export async function executeAppointmentTool(
   toolName: string,
   rawArgs: Record<string, unknown> | undefined,
-  auth: VerifiedAppointmentAuth
+  auth: VerifiedAppointmentAuth,
+  options?: AppointmentToolRuntimeOptions
 ): Promise<ToolExecutionResult> {
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
   switch (toolName) {
@@ -1120,29 +1652,52 @@ export async function executeAppointmentTool(
         limit: typeof args.limit === 'number' ? args.limit : undefined,
       });
     case 'check_availability':
-      return checkAvailability({
-        doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
-        appointment_date:
-          typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
-        preferred_time: typeof args.preferred_time === 'string' ? args.preferred_time : undefined,
-      });
+      return checkAvailability(
+        {
+          doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
+          appointment_date:
+            typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
+          preferred_time: typeof args.preferred_time === 'string' ? args.preferred_time : undefined,
+        },
+        options
+      );
     case 'book_appointment':
-      return bookAppointment(auth, {
-        doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
-        appointment_date:
-          typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
-        appointment_time:
-          typeof args.appointment_time === 'string' ? args.appointment_time : undefined,
-        reason: typeof args.reason === 'string' ? args.reason : undefined,
-        symptoms: typeof args.symptoms === 'string' ? args.symptoms : undefined,
-        consultation_type:
-          typeof args.consultation_type === 'string' ? args.consultation_type : undefined,
-        notes: typeof args.notes === 'string' ? args.notes : undefined,
-        contact_number: typeof args.contact_number === 'string' ? args.contact_number : undefined,
-        patient_name: typeof args.patient_name === 'string' ? args.patient_name : undefined,
-      });
+      return bookAppointment(
+        auth,
+        {
+          doctor_id: typeof args.doctor_id === 'string' ? args.doctor_id : undefined,
+          appointment_date:
+            typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
+          appointment_time:
+            typeof args.appointment_time === 'string' ? args.appointment_time : undefined,
+          reason: typeof args.reason === 'string' ? args.reason : undefined,
+          symptoms: typeof args.symptoms === 'string' ? args.symptoms : undefined,
+          consultation_type:
+            typeof args.consultation_type === 'string' ? args.consultation_type : undefined,
+          notes: typeof args.notes === 'string' ? args.notes : undefined,
+          contact_number: typeof args.contact_number === 'string' ? args.contact_number : undefined,
+          patient_name: typeof args.patient_name === 'string' ? args.patient_name : undefined,
+        },
+        options
+      );
     case 'list_my_appointments':
-      return listPatientAppointments(auth);
+      return listPatientAppointments(auth, options);
+    case 'cancel_appointment':
+      return cancelAppointment(
+        auth,
+        {
+          appointment_id:
+            typeof args.appointment_id === 'string' ? args.appointment_id : undefined,
+          doctor_name: typeof args.doctor_name === 'string' ? args.doctor_name : undefined,
+          appointment_date:
+            typeof args.appointment_date === 'string' ? args.appointment_date : undefined,
+          appointment_time:
+            typeof args.appointment_time === 'string' ? args.appointment_time : undefined,
+          reason: typeof args.reason === 'string' ? args.reason : undefined,
+          confirmed: args.confirmed === true,
+        },
+        options
+      );
     default:
       return {
         ok: false,
@@ -1260,6 +1815,42 @@ export const APPOINTMENT_AGENT_INTERACTIONS_TOOLS = [
       properties: {},
     },
   },
+  {
+    type: 'function' as const,
+    name: 'cancel_appointment',
+    description:
+      'Cancel one of the authenticated patient’s real Scheduled/Confirmed appointments in Supabase (updates status to Cancelled, never deletes). First call with confirmed=false to resolve and verify the exact appointment; ONLY call with confirmed=true after the patient explicitly confirms cancelling that specific appointment.',
+    parameters: {
+      type: 'object',
+      properties: {
+        appointment_id: {
+          type: 'string',
+          description: 'Exact appointment_id of the appointment to cancel (when known).',
+        },
+        doctor_name: {
+          type: 'string',
+          description: 'Doctor name mentioned by the patient (e.g., "Dr. Ramesh").',
+        },
+        appointment_date: {
+          type: 'string',
+          description: 'Appointment date in YYYY-MM-DD format.',
+        },
+        appointment_time: {
+          type: 'string',
+          description: 'Appointment time (e.g., "10:00", "10:00 AM", "14:30").',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional cancellation reason stated by the patient.',
+        },
+        confirmed: {
+          type: 'boolean',
+          description:
+            'MUST be false when looking up/previewing an appointment for confirmation. Set to true ONLY after the patient explicitly confirms they want to cancel that specific appointment.',
+        },
+      },
+    },
+  },
 ];
 
 export const APPOINTMENT_AGENT_LIVE_TOOLS: FunctionDeclaration[] = [
@@ -1365,6 +1956,41 @@ export const APPOINTMENT_AGENT_LIVE_TOOLS: FunctionDeclaration[] = [
       properties: {},
     },
   },
+  {
+    name: 'cancel_appointment',
+    description:
+      'Cancel one of the authenticated patient’s real Scheduled/Confirmed appointments in Supabase (updates status to Cancelled, never deletes). First call with confirmed=false to match the exact appointment; ONLY call with confirmed=true after the patient explicitly confirms.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        appointment_id: {
+          type: Type.STRING,
+          description: 'Exact appointment_id to cancel (when known).',
+        },
+        doctor_name: {
+          type: Type.STRING,
+          description: 'Doctor name mentioned by the patient (e.g., "Dr. Ramesh").',
+        },
+        appointment_date: {
+          type: Type.STRING,
+          description: 'Appointment date in YYYY-MM-DD format.',
+        },
+        appointment_time: {
+          type: Type.STRING,
+          description: 'Appointment time (e.g., "10:00", "10:00 AM", "14:30").',
+        },
+        reason: {
+          type: Type.STRING,
+          description: 'Optional cancellation reason.',
+        },
+        confirmed: {
+          type: Type.BOOLEAN,
+          description:
+            'MUST be false for initial lookup/preview. Set to true ONLY after the patient explicitly confirms cancelling that specific appointment.',
+        },
+      },
+    },
+  },
 ];
 
 export function buildAppointmentAgentSystemInstruction(options: {
@@ -1372,7 +1998,7 @@ export function buildAppointmentAgentSystemInstruction(options: {
   languageLabel?: string;
   auth: VerifiedAppointmentAuth;
 }): string {
-  let tz = 'America/Los_Angeles';
+  let tz = DEFAULT_HOSPITAL_TIMEZONE;
   let todayDate = '';
   let currentTime = '';
   try {
@@ -1381,9 +2007,9 @@ export function buildAppointmentAgentSystemInstruction(options: {
     todayDate = local.dateStr;
     currentTime = local.timeStr;
   } catch {
-    const now = new Date();
-    todayDate = now.toISOString().slice(0, 10);
-    currentTime = now.toISOString().slice(11, 16);
+    const local = getHospitalLocalDateTime(DEFAULT_HOSPITAL_TIMEZONE);
+    todayDate = local.dateStr;
+    currentTime = local.timeStr;
   }
 
   const modeLines =
@@ -1431,9 +2057,20 @@ export function buildAppointmentAgentSystemInstruction(options: {
     `5. Call "book_appointment" ONLY after explicit confirmation. Report the returned appointment_id, doctor name, date, time, hospital branch, and status.`,
     `6. Use "list_my_appointments" whenever the patient asks to check their existing or upcoming appointments.`,
     ``,
-    `STRICT HONESTY RULES:`,
+    `APPOINTMENT CANCELLATION WORKFLOW:`,
+    `1. When the patient asks to cancel an appointment (e.g., "Cancel my appointment with Dr. Ramesh tomorrow" or "Cancel my appointment on December 26 at 10 AM"), resolve relative dates using ${todayDate} and call "cancel_appointment" with confirmed=false (passing doctor_name, appointment_date, appointment_time, and/or appointment_id).`,
+    `2. If "cancel_appointment" returns needs_clarification=true because multiple appointments match, list each matching appointment (doctor, specialty, date, time, ID) and ask the patient which one they want to cancel. NEVER guess.`,
+    `3. If "cancel_appointment" returns needs_confirmation=true for a single match, clearly summarize the appointment (doctor name, specialty, date, time, status, and appointment ID) and ask EXACTLY: "Are you sure you want to cancel this appointment?"`,
+    `4. Call "cancel_appointment" with confirmed=true and the exact appointment_id ONLY after the patient explicitly confirms (e.g., saying "yes", "yes cancel it", or "confirm" in direct reply to the pending cancellation question).`,
+    `5. If the patient says "no" or changes their mind, do NOT call cancel_appointment with confirmed=true; confirm their appointment remains unchanged.`,
+    `6. Report cancellation success ONLY when "cancel_appointment" returned ok=true with cancelled=true and verified_in_database=true. If cancellation fails (e.g., already cancelled, not found, unauthorized, database error), explain the exact reason clearly.`,
+    ``,
+    `STRICT HONESTY & PAST-TIME SAFETY RULES:`,
+    `- Current hospital time is ${todayDate} ${currentTime} (${tz}). NEVER confirm, book, or imply availability for any date/time earlier than or equal to ${todayDate} ${currentTime} (${tz}).`,
+    `- ALWAYS rely on "check_availability" and "book_appointment" server validation to decide whether a slot is in the future, within the doctor's working hours, and open.`,
+    `- If a requested time is rejected because it has already passed, tell the patient clearly: "${PAST_APPOINTMENT_ERROR_MESSAGE}" and ask them to pick a future available slot from check_availability.`,
     `- NEVER invent or guess doctor names, doctor IDs, available time slots, consultation fees, or appointment IDs.`,
-    `- NEVER say an appointment is booked, confirmed, or saved unless "book_appointment" returned ok=true with verified_in_database=true and a real appointment_id.`,
-    `- If any tool returns an error or conflict (e.g., slot already booked, doctor not found, database error), explain the exact problem plainly and offer concrete next steps (such as another open slot from check_availability).`,
+    `- NEVER say an appointment is booked, confirmed, cancelled, or saved unless the corresponding tool returned ok=true with verified_in_database=true and a real appointment_id.`,
+    `- If any tool returns an error or conflict (e.g., past time, outside doctor working hours, slot already booked, already cancelled, doctor not found, database error), explain the exact problem plainly and offer concrete next steps.`,
   ].join('\n');
 }

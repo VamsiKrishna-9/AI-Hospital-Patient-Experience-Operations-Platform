@@ -186,6 +186,7 @@ export interface TextAgentTurnResult {
   reply?: string;
   sessionId?: string;
   bookedAppointment?: Record<string, unknown>;
+  cancelledAppointment?: Record<string, unknown>;
   error?: string;
 }
 
@@ -223,6 +224,7 @@ export async function runAppointmentAgentTextTurn(params: {
 
   let conversationItems: HistoryItem[] = [...baseHistory, userTurn];
   let bookedAppointment: Record<string, unknown> | undefined;
+  let cancelledAppointment: Record<string, unknown> | undefined;
   let stickyModel: string | undefined;
 
   const systemInstruction = buildAppointmentAgentSystemInstruction({
@@ -283,6 +285,7 @@ export async function runAppointmentAgentTextTurn(params: {
           reply: replyText,
           sessionId: params.sessionId,
           ...(bookedAppointment ? { bookedAppointment } : {}),
+          ...(cancelledAppointment ? { cancelledAppointment } : {}),
         };
       }
 
@@ -311,6 +314,9 @@ export async function runAppointmentAgentTextTurn(params: {
 
           if (toolResult.ok && toolResult.bookedAppointment) {
             bookedAppointment = toolResult.bookedAppointment;
+          }
+          if (toolResult.ok && toolResult.cancelledAppointment) {
+            cancelledAppointment = toolResult.cancelledAppointment;
           }
 
           return {

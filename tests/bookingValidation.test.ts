@@ -2,7 +2,7 @@
  * Automated Test Suite: Appointment Booking Integration & Validation Audit
  * Tests request-field normalization, branch filtering, timezone-aware date checks,
  * slot validation, inactive/missing doctor rejection, patient_id spoofing prevention,
- * dynamic IANA timezone resolution (Asia/Kolkata vs America/Los_Angeles fallback),
+ * dynamic IANA timezone resolution (Asia/Kolkata default fallback),
  * and doctor onboarding branch validation.
  * Uses isolated in-memory mocks: ZERO database writes.
  */
@@ -222,7 +222,7 @@ test('Timezone: Midnight UTC boundary causes calendar date divergence in Asia/Ko
   // but accepted in America/Los_Angeles (as current day)
   const kolkataValidation = validateAppointmentDate('2026-10-23', 'Asia/Kolkata', boundaryUtcTimestamp);
   assert.equal(kolkataValidation.valid, false, '2026-10-23 is in the past for Asia/Kolkata at this moment');
-  assert.ok(kolkataValidation.message?.includes('Appointments cannot be scheduled for past dates'));
+  assert.ok(kolkataValidation.message?.includes('This appointment time has already passed'));
 
   const laValidation = validateAppointmentDate('2026-10-23', 'America/Los_Angeles', boundaryUtcTimestamp);
   assert.equal(laValidation.valid, true, '2026-10-23 is valid (today) for America/Los_Angeles at this moment');
@@ -277,14 +277,14 @@ test('Timezone: Fails safely with explicit Error on invalid timezone configurati
   }
 });
 
-// --- TEST GROUP 11: Timezone — Backward-Compatible Fallback when Variable is Unset ---
-test('Timezone: Preserves America/Los_Angeles fallback when HOSPITAL_TIMEZONE is unset', () => {
+// --- TEST GROUP 11: Timezone — Asia/Kolkata Default Fallback when Variable is Unset ---
+test('Timezone: Defaults to Asia/Kolkata when HOSPITAL_TIMEZONE is unset', () => {
   const originalEnv = process.env.HOSPITAL_TIMEZONE;
   try {
     delete process.env.HOSPITAL_TIMEZONE;
     const resolved = getHospitalTimezone();
     assert.equal(resolved, DEFAULT_HOSPITAL_TIMEZONE);
-    assert.equal(resolved, 'America/Los_Angeles');
+    assert.equal(resolved, 'Asia/Kolkata');
 
     // Works with getHospitalLocalDateTime without arguments
     const localNow = getHospitalLocalDateTime();

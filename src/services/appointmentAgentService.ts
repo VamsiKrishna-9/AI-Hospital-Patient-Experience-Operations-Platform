@@ -17,6 +17,7 @@ export interface AppointmentAgentResponse {
   reply?: string;
   sessionId?: string;
   appointment?: Record<string, unknown>;
+  cancelledAppointment?: Record<string, unknown>;
   error?: string;
   statusCode?: number;
 }
@@ -781,6 +782,13 @@ export async function sendAppointmentAgentMessage(
         ? (directRes.data.appointment as Record<string, unknown>)
         : undefined;
 
+    const cancelledAppointment =
+      directRes.data?.cancelledAppointment &&
+      typeof directRes.data.cancelledAppointment === 'object' &&
+      typeof directRes.data.cancelledAppointment.appointment_id === 'string'
+        ? (directRes.data.cancelledAppointment as Record<string, unknown>)
+        : undefined;
+
     return {
       success: true,
       reply,
@@ -791,6 +799,7 @@ export async function sendAppointmentAgentMessage(
           ? directRes.data.sessionId
           : sessionId,
       ...(bookedAppointment ? { appointment: bookedAppointment } : {}),
+      ...(cancelledAppointment ? { cancelledAppointment } : {}),
     };
   } catch (directErr: any) {
     const durationMs = Date.now() - startedAt;

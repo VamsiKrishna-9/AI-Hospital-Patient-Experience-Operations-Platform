@@ -83,14 +83,19 @@ import {
   sanitizeError,
 } from './src/server/supabase';
 import {
+  PAST_APPOINTMENT_ERROR_MESSAGE,
   getHospitalTimezone,
   getHospitalLocalDateTime,
   validateAppointmentDate,
   validateAppointmentTimeSlot,
+  validateDoctorWorkingHours,
   validateHospitalBranch,
 } from './src/server/bookingValidation';
 import { attachAppointmentLiveVoiceServer } from './src/server/liveAppointmentVoice';
-import { verifySupabaseUserAndPatient } from './src/server/appointmentAgentTools';
+import {
+  cancelAppointment,
+  verifySupabaseUserAndPatient,
+} from './src/server/appointmentAgentTools';
 import { runAppointmentAgentTextTurn } from './src/server/appointmentAgentText';
 import {
   loadPatientNotifications,
@@ -3898,21 +3903,80 @@ app.get('/api/booking/availability', async (req: Request, res: Response) => {
   }
 
   try {
-    const { data: booked } = await client
-      .from('silver_appointments')
-      .select('appointment_time')
-      .eq('doctor_id', String(doctorId))
-      .eq('appointment_date', String(date))
-      .in('status', ['Scheduled', 'Confirmed']);
+    let tz: string;
+    let hospitalNow: { dateStr: string; timeStr: string };
+    try {
+      tz = getHospitalTimezone();
+      hospitalNow = getHospitalLocalDateTime(tz);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        errorType: 'SERVER_CONFIGURATION_ERROR',
+        message: `Hospital timezone configuration error: ${sanitizeError(err)}`,
+      });
+    }
+
+    const dateCheck = validateAppointmentDate(date, tz);
+    if (!dateCheck.valid) {
+      return res.json({
+        success: true,
+        date: String(date),
+        doctorId: String(doctorId),
+        timezone: tz,
+        slots: STANDARD_CLINIC_SLOTS.map((time) => ({
+          time,
+          available: false,
+          isAvailable: false,
+          reason: 'past_date',
+        })),
+      });
+    }
+
+    const [{ data: doctor }, { data: booked }] = await Promise.all([
+      client
+        .from('silver_doctors')
+        .select('doctor_id, availability_schedule, is_active')
+        .eq('doctor_id', String(doctorId))
+        .maybeSingle(),
+      client
+        .from('silver_appointments')
+        .select('appointment_time')
+        .eq('doctor_id', String(doctorId))
+        .eq('appointment_date', String(date))
+        .in('status', ['Scheduled', 'Confirmed']),
+    ]);
 
     const bookedTimes = new Set((booked || []).map((b) => b.appointment_time?.slice(0, 5)));
+    const [nowH, nowM] = hospitalNow.timeStr.split(':').map(Number);
 
     const slots = STANDARD_CLINIC_SLOTS.map((time) => {
-      const isFree = !bookedTimes.has(time);
+      const isBooked = bookedTimes.has(time);
+      const isPastToday =
+        date === hospitalNow.dateStr &&
+        (() => {
+          const [slotH, slotM] = time.split(':').map(Number);
+          return slotH * 60 + slotM <= nowH * 60 + nowM;
+        })();
+      const hoursCheck = doctor
+        ? validateDoctorWorkingHours(doctor.availability_schedule, date, time)
+        : { valid: true };
+      const isDoctorActive = doctor ? doctor.is_active !== false : true;
+      const isFree = isDoctorActive && !isBooked && !isPastToday && hoursCheck.valid;
       return {
         time,
         available: isFree,
         isAvailable: isFree,
+        ...(!isFree
+          ? {
+              reason: !isDoctorActive
+                ? 'doctor_inactive'
+                : isBooked
+                  ? 'already_booked'
+                  : isPastToday
+                    ? 'past_time_today'
+                    : 'outside_doctor_hours',
+            }
+          : {}),
       };
     });
 
@@ -3920,6 +3984,7 @@ app.get('/api/booking/availability', async (req: Request, res: Response) => {
       success: true,
       date: String(date),
       doctorId: String(doctorId),
+      timezone: tz,
       slots,
     });
   } catch (err: any) {
@@ -3974,10 +4039,11 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
     });
   }
 
-  // 3. Past-date check with hospital local timezone awareness
-  let hospitalNow: { dateStr: string; timeStr: string };
+  // 3. Past/current date & time validation with hospital local timezone (Asia/Kolkata default)
+  let slotValidation: { valid: boolean; normalizedTime: string; isPast?: boolean; message?: string };
   try {
-    hospitalNow = getHospitalLocalDateTime();
+    const tz = getHospitalTimezone();
+    slotValidation = validateAppointmentTimeSlot(rawTime, appointmentDate, tz);
   } catch (err: any) {
     return res.status(500).json({
       success: false,
@@ -3986,33 +4052,13 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
     });
   }
 
-  if (appointmentDate < hospitalNow.dateStr) {
+  if (!slotValidation.valid) {
     return res.status(400).json({
       success: false,
-      message: `Appointments cannot be scheduled for past dates. Today is ${hospitalNow.dateStr}.`,
+      message: slotValidation.message || PAST_APPOINTMENT_ERROR_MESSAGE,
     });
   }
-
-  // 4. Operating hours & time slot validation
-  const normalizedTime = rawTime.length > 5 ? rawTime.slice(0, 5) : rawTime.padStart(5, '0');
-  if (!STANDARD_CLINIC_SLOTS.includes(normalizedTime)) {
-    return res.status(400).json({
-      success: false,
-      message: `Selected appointment time (${normalizedTime}) is outside clinic operating slots. Available slots: ${STANDARD_CLINIC_SLOTS.join(', ')}.`,
-    });
-  }
-
-  // If appointment is today, verify slot has not already passed
-  if (appointmentDate === hospitalNow.dateStr) {
-    const [slotH, slotM] = normalizedTime.split(':').map(Number);
-    const [nowH, nowM] = hospitalNow.timeStr.split(':').map(Number);
-    if (slotH * 60 + slotM <= nowH * 60 + nowM) {
-      return res.status(400).json({
-        success: false,
-        message: `Appointment time ${normalizedTime} has already passed for today. Please select a future time slot.`,
-      });
-    }
-  }
+  const normalizedTime = slotValidation.normalizedTime;
 
   // 5. Consultation type validation against canonical schema CHECK constraint
   const ALLOWED_CONSULTATION_TYPES = ['In-Person', 'Online', 'Video', 'Telehealth'];
@@ -4032,10 +4078,10 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
   }
 
   try {
-    // 6. Verify selected doctor exists and is active in public.silver_doctors
+    // 6. Verify selected doctor exists, is active, and works at the requested date/time
     const { data: doctor, error: doctorErr } = await client
       .from('silver_doctors')
-      .select('doctor_id, doctor_name, hospital_branch, specialty, is_active')
+      .select('doctor_id, doctor_name, hospital_branch, specialty, availability_schedule, is_active')
       .eq('doctor_id', doctorId)
       .maybeSingle();
 
@@ -4057,6 +4103,20 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
       return res.status(400).json({
         success: false,
         message: `Dr. ${doctor.doctor_name || doctorId} is currently not accepting appointments.`,
+      });
+    }
+
+    const workingHoursCheck = validateDoctorWorkingHours(
+      doctor.availability_schedule,
+      appointmentDate,
+      normalizedTime
+    );
+    if (!workingHoursCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message:
+          workingHoursCheck.message ||
+          `Dr. ${doctor.doctor_name || doctorId} is not available at ${normalizedTime} on ${appointmentDate}.`,
       });
     }
 
@@ -4111,7 +4171,14 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
     appointmentError = resInsert.error;
 
     if (appointmentError) {
-      if (appointmentError.message?.includes('already has an active appointment') || appointmentError.code === '23505') {
+      const lowerErr = String(appointmentError.message || '').toLowerCase();
+      if (lowerErr.includes('already passed') || lowerErr.includes('past appointment')) {
+        return res.status(400).json({
+          success: false,
+          message: PAST_APPOINTMENT_ERROR_MESSAGE,
+        });
+      }
+      if (lowerErr.includes('already has an active appointment') || appointmentError.code === '23505') {
         return res.status(409).json({
           success: false,
           message: `Scheduling conflict: This doctor already has an active appointment at ${normalizedTime} on ${appointmentDate}.`,
@@ -4193,57 +4260,35 @@ app.post('/api/booking/cancel', authenticateToken, requirePatientRole, async (re
   }
 
   try {
-    // First check existing appointment state for diagnostics
-    const { data: existingApt } = await client
-      .from('silver_appointments')
-      .select('appointment_id, patient_id, status')
-      .eq('appointment_id', appointmentId)
-      .maybeSingle();
+    const result = await cancelAppointment(
+      {
+        valid: true,
+        statusCode: 200,
+        userId: (req as any).user?.id || patientId,
+        patientId,
+        role: 'patient',
+      },
+      {
+        appointment_id: String(appointmentId).trim(),
+        reason: typeof reason === 'string' ? reason : undefined,
+        confirmed: true,
+      },
+      { adminClient: client }
+    );
 
-    console.log('[Server /api/booking/cancel] Existing appointment record in DB:', existingApt);
-
-    const { data, error } = await client
-      .from('silver_appointments')
-      .update({
-        status: 'Cancelled',
-      })
-      .eq('appointment_id', appointmentId)
-      .eq('patient_id', patientId)
-      .in('status', ['Scheduled', 'Confirmed', 'scheduled', 'confirmed'])
-      .select()
-      .single();
-
-    console.log('[Server /api/booking/cancel] Supabase update result:', { data, error });
-
-    if (error || !data) {
-      console.warn('[Server /api/booking/cancel] Update failed or zero rows affected:', error?.message);
-      return res.status(400).json({
+    if (!result.ok || !result.cancelledAppointment) {
+      return res.status(result.statusCode || 400).json({
         success: false,
-        message: error?.message || `Appointment not found, does not belong to patient ${patientId}, or is not in cancellable state.`,
+        message:
+          result.error ||
+          `Appointment not found, does not belong to patient ${patientId}, or is not in cancellable state.`,
       });
     }
-
-    const { data: docInfo } = await client
-      .from('silver_doctors')
-      .select('doctor_name, specialty')
-      .eq('doctor_id', data.doctor_id)
-      .maybeSingle();
-
-    await upsertAppointmentNotification(client, {
-      patientId,
-      appointmentId: data.appointment_id,
-      doctorName: docInfo?.doctor_name || 'Assigned Physician',
-      specialty: docInfo?.specialty || null,
-      appointmentDate: data.appointment_date,
-      appointmentTime: String(data.appointment_time || '').slice(0, 5),
-      status: data.status || 'Cancelled',
-      eventKind: 'cancelled',
-    });
 
     return res.json({
       success: true,
       message: 'Appointment cancelled successfully.',
-      appointment: data,
+      appointment: result.cancelledAppointment,
     });
   } catch (err: any) {
     console.error('[Server /api/booking/cancel] Exception:', err);
@@ -9241,6 +9286,7 @@ app.post('/api/appointment-agent/assistant', async (req: Request, res: Response)
     session_id: result.sessionId || rawSessionId,
     reply: result.reply,
     ...(result.bookedAppointment ? { appointment: result.bookedAppointment } : {}),
+    ...(result.cancelledAppointment ? { cancelledAppointment: result.cancelledAppointment } : {}),
   });
 });
 
