@@ -182,6 +182,7 @@ interface UseAppointmentVoiceOptions {
   onAssistantSpeechFinal?: (text: string) => void;
   onLangGraphTurn?: (turn: LangGraphVoiceTurn) => void;
   onAppointmentBooked?: (appointment: Record<string, unknown>) => void;
+  onAppointmentCancelled?: (appointment: Record<string, unknown>) => void;
 }
 
 export function useAppointmentVoice({
@@ -192,6 +193,7 @@ export function useAppointmentVoice({
   onAssistantSpeechFinal,
   onLangGraphTurn,
   onAppointmentBooked,
+  onAppointmentCancelled,
 }: UseAppointmentVoiceOptions) {
   const [isListening, setIsListening] = useState(false);
   const [isSpeechDetected, setIsSpeechDetected] = useState(false);
@@ -235,6 +237,7 @@ export function useAppointmentVoice({
   const onAssistantSpeechFinalRef = useRef(onAssistantSpeechFinal);
   const onLangGraphTurnRef = useRef(onLangGraphTurn);
   const onAppointmentBookedRef = useRef(onAppointmentBooked);
+  const onAppointmentCancelledRef = useRef(onAppointmentCancelled);
   const inputTranscriptBufferRef = useRef('');
   const outputTranscriptBufferRef = useRef('');
   const hasCommittedUserForTurnRef = useRef(false);
@@ -248,6 +251,7 @@ export function useAppointmentVoice({
   onAssistantSpeechFinalRef.current = onAssistantSpeechFinal;
   onLangGraphTurnRef.current = onLangGraphTurn;
   onAppointmentBookedRef.current = onAppointmentBooked;
+  onAppointmentCancelledRef.current = onAppointmentCancelled;
 
   const flushUserTranscript = useCallback((fallbackText?: string) => {
     const text = (inputTranscriptBufferRef.current || fallbackText || '').trim();
@@ -719,6 +723,16 @@ export function useAppointmentVoice({
             typeof msg.appointment.appointment_id === 'string'
           ) {
             onAppointmentBookedRef.current?.(msg.appointment as Record<string, unknown>);
+          }
+          break;
+        }
+        case 'appointment_cancelled': {
+          if (
+            msg.appointment &&
+            typeof msg.appointment === 'object' &&
+            typeof msg.appointment.appointment_id === 'string'
+          ) {
+            onAppointmentCancelledRef.current?.(msg.appointment as Record<string, unknown>);
           }
           break;
         }

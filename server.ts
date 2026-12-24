@@ -92,7 +92,10 @@ import {
   validateHospitalBranch,
 } from './src/server/bookingValidation';
 import { attachAppointmentLiveVoiceServer } from './src/server/liveAppointmentVoice';
-import { verifySupabaseUserAndPatient } from './src/server/appointmentAgentTools';
+import {
+  cancelAppointment,
+  verifySupabaseUserAndPatient,
+} from './src/server/appointmentAgentTools';
 import { runAppointmentAgentTextTurn } from './src/server/appointmentAgentText';
 import {
   loadPatientNotifications,
@@ -4257,57 +4260,35 @@ app.post('/api/booking/cancel', authenticateToken, requirePatientRole, async (re
   }
 
   try {
-    // First check existing appointment state for diagnostics
-    const { data: existingApt } = await client
-      .from('silver_appointments')
-      .select('appointment_id, patient_id, status')
-      .eq('appointment_id', appointmentId)
-      .maybeSingle();
+    const result = await cancelAppointment(
+      {
+        valid: true,
+        statusCode: 200,
+        userId: (req as any).user?.id || patientId,
+        patientId,
+        role: 'patient',
+      },
+      {
+        appointment_id: String(appointmentId).trim(),
+        reason: typeof reason === 'string' ? reason : undefined,
+        confirmed: true,
+      },
+      { adminClient: client }
+    );
 
-    console.log('[Server /api/booking/cancel] Existing appointment record in DB:', existingApt);
-
-    const { data, error } = await client
-      .from('silver_appointments')
-      .update({
-        status: 'Cancelled',
-      })
-      .eq('appointment_id', appointmentId)
-      .eq('patient_id', patientId)
-      .in('status', ['Scheduled', 'Confirmed', 'scheduled', 'confirmed'])
-      .select()
-      .single();
-
-    console.log('[Server /api/booking/cancel] Supabase update result:', { data, error });
-
-    if (error || !data) {
-      console.warn('[Server /api/booking/cancel] Update failed or zero rows affected:', error?.message);
-      return res.status(400).json({
+    if (!result.ok || !result.cancelledAppointment) {
+      return res.status(result.statusCode || 400).json({
         success: false,
-        message: error?.message || `Appointment not found, does not belong to patient ${patientId}, or is not in cancellable state.`,
+        message:
+          result.error ||
+          `Appointment not found, does not belong to patient ${patientId}, or is not in cancellable state.`,
       });
     }
-
-    const { data: docInfo } = await client
-      .from('silver_doctors')
-      .select('doctor_name, specialty')
-      .eq('doctor_id', data.doctor_id)
-      .maybeSingle();
-
-    await upsertAppointmentNotification(client, {
-      patientId,
-      appointmentId: data.appointment_id,
-      doctorName: docInfo?.doctor_name || 'Assigned Physician',
-      specialty: docInfo?.specialty || null,
-      appointmentDate: data.appointment_date,
-      appointmentTime: String(data.appointment_time || '').slice(0, 5),
-      status: data.status || 'Cancelled',
-      eventKind: 'cancelled',
-    });
 
     return res.json({
       success: true,
       message: 'Appointment cancelled successfully.',
-      appointment: data,
+      appointment: result.cancelledAppointment,
     });
   } catch (err: any) {
     console.error('[Server /api/booking/cancel] Exception:', err);
@@ -9305,6 +9286,7 @@ app.post('/api/appointment-agent/assistant', async (req: Request, res: Response)
     session_id: result.sessionId || rawSessionId,
     reply: result.reply,
     ...(result.bookedAppointment ? { appointment: result.bookedAppointment } : {}),
+    ...(result.cancelledAppointment ? { cancelledAppointment: result.cancelledAppointment } : {}),
   });
 });
 

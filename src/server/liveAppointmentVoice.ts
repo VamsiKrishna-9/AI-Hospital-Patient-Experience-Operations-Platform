@@ -257,6 +257,13 @@ export function attachAppointmentLiveVoiceServer(httpServer: HttpServer): WebSoc
           });
         }
 
+        if (result.ok && result.cancelledAppointment) {
+          sendJson(clientWs, {
+            type: 'appointment_cancelled',
+            appointment: result.cancelledAppointment,
+          });
+        }
+
         if (!result.ok && (result.statusCode === 401 || result.statusCode === 403)) {
           sendJson(clientWs, {
             type: 'error',
@@ -573,7 +580,7 @@ export function attachAppointmentLiveVoiceServer(httpServer: HttpServer): WebSoc
                 role: 'user',
                 parts: [
                   {
-                    text: `[Context sync — already handled via text chat, do not duplicate tool bookings for this message]: ${msg.text
+                    text: `[Context sync — already handled via text chat, do not duplicate tool bookings or cancellations for this message]: ${msg.text
                       .trim()
                       .slice(0, 2000)}`,
                   },

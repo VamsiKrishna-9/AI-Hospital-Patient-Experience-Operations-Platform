@@ -499,6 +499,32 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
     [showToastMessage]
   );
 
+  const handleAiAppointmentCancelled = useCallback(
+    (cancelled: Record<string, unknown>) => {
+      const aptId = typeof cancelled.appointment_id === 'string' ? cancelled.appointment_id : '';
+      const doctorName =
+        typeof cancelled.doctor_name === 'string' ? cancelled.doctor_name : 'your doctor';
+      const dateStr =
+        typeof cancelled.appointment_date === 'string' ? cancelled.appointment_date : '';
+      const timeStr =
+        typeof cancelled.appointment_time === 'string'
+          ? cancelled.appointment_time.slice(0, 5)
+          : '';
+      const dedupeKey = aptId ? `apt:${aptId}:status:cancelled:${dateStr}_${timeStr}` : '';
+
+      if (dedupeKey && !seenNotificationKeysRef.current.has(dedupeKey)) {
+        seenNotificationKeysRef.current.add(dedupeKey);
+        showToastMessage(
+          `Appointment cancelled with ${doctorName}${dateStr ? ` on ${dateStr}` : ''}${timeStr ? ` at ${timeStr}` : ''}${aptId ? ` (ID: ${aptId})` : ''}.`,
+          6500
+        );
+      }
+
+      void fetchDashboardRef.current({ silent: true });
+    },
+    [showToastMessage]
+  );
+
   const handleCancelAppointment = async (appointmentId: string) => {
     console.log('[PatientDashboard] Cancel Appointment clicked for ID:', appointmentId);
     if (!appointmentId) {
@@ -795,6 +821,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
               void fetchDashboard({ silent: true });
             }}
             onAppointmentBooked={handleAiAppointmentBooked}
+            onAppointmentCancelled={handleAiAppointmentCancelled}
           />
         )}
 
@@ -1131,6 +1158,12 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ user, onLogo
                   const upcomingIds = new Set(dashboardData.upcomingAppointments.map((u) => u.appointment_id));
                   const recentUpdates = (dashboardData.allAppointments || [])
                     .filter((a) => !upcomingIds.has(a.appointment_id))
+                    .slice()
+                    .sort((a, b) => {
+                      const keyA = `${a.appointment_date || ''} ${String(a.appointment_time || '').slice(0, 5)}`;
+                      const keyB = `${b.appointment_date || ''} ${String(b.appointment_time || '').slice(0, 5)}`;
+                      return keyB.localeCompare(keyA);
+                    })
                     .slice(0, 6);
                   if (recentUpdates.length === 0) return null;
                   return (

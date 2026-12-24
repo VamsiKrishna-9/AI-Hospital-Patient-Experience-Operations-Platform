@@ -46,6 +46,7 @@ interface AiAppointmentAgentPageProps {
   patientKey?: string;
   onBackToDashboard: () => void;
   onAppointmentBooked?: (appointment: Record<string, unknown>) => void;
+  onAppointmentCancelled?: (appointment: Record<string, unknown>) => void;
 }
 
 const WELCOME_MESSAGE =
@@ -203,6 +204,7 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
   patientKey,
   onBackToDashboard,
   onAppointmentBooked,
+  onAppointmentCancelled,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const scopeId = patientKey || 'patient';
@@ -257,6 +259,9 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
 
   const onAppointmentBookedRef = useRef(onAppointmentBooked);
   onAppointmentBookedRef.current = onAppointmentBooked;
+
+  const onAppointmentCancelledRef = useRef(onAppointmentCancelled);
+  onAppointmentCancelledRef.current = onAppointmentCancelled;
 
   useEffect(() => {
     try {
@@ -353,6 +358,12 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
             typeof response.appointment.appointment_id === 'string'
           ) {
             onAppointmentBookedRef.current?.(response.appointment);
+          }
+          if (
+            response.cancelledAppointment &&
+            typeof response.cancelledAppointment.appointment_id === 'string'
+          ) {
+            onAppointmentCancelledRef.current?.(response.cancelledAppointment);
           }
         } else {
           const errorText =
@@ -491,6 +502,9 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
     onLangGraphTurn: handleLangGraphVoiceTurn,
     onAppointmentBooked: (apt) => {
       onAppointmentBookedRef.current?.(apt);
+    },
+    onAppointmentCancelled: (apt) => {
+      onAppointmentCancelledRef.current?.(apt);
     },
   });
 
