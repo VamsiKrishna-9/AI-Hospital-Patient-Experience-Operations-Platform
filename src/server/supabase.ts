@@ -11,7 +11,7 @@ export function sanitizeError(err: any): string {
   const str = typeof err === 'string' ? err : err?.message || String(err);
   return str
     .replace(/(password|passwd|pwd)=[^\s&;]+/gi, '$1=******')
-    .replace(/\/\/[^:]+:[^@]+@/g, '//***:***@');
+    .replace(/\/\/[^:/@\s]+:[^/@\s]+@/g, '//***:***@');
 }
 
 export interface SupabaseConfig {

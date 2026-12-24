@@ -8,19 +8,21 @@ import assert from 'node:assert';
 import fs from 'fs';
 
 import { validateSupabaseAccessToken } from '../src/services/appointmentAgentService';
+import { mergeTranscriptChunk } from '../src/hooks/useAppointmentVoice';
+import { normalizeTimeTo24Hour } from '../src/server/appointmentAgentTools';
 
 test('Appointment Agent Client & Hook Invariants: Voice API, Interruptions, Language & Backend Contract', () => {
   const serviceSrc = fs.readFileSync('src/services/appointmentAgentService.ts', 'utf8');
   assert.ok(
-    serviceSrc.includes('https://mediai-intelligent-appointment-agent.onrender.com') &&
-      (serviceSrc.includes("'/chat'") || serviceSrc.includes('`${base}/chat`')),
-    'appointmentAgentService must target the Render FastAPI POST /chat endpoint'
+    serviceSrc.includes('/api/appointment-agent/assistant') &&
+      serviceSrc.includes('https://mediai-intelligent-appointment-agent.onrender.com'),
+    'appointmentAgentService must default to unified /api/appointment-agent/assistant while keeping Render URL override support'
   );
   assert.ok(
     serviceSrc.includes('session_id: sessionId') &&
       serviceSrc.includes('message: trimmed') &&
       !serviceSrc.includes('/api/appointment-agent/chat'),
-    'appointmentAgentService must send { session_id, message } directly to Render without Express /chat proxy fallback'
+    'appointmentAgentService must send { session_id, message } without legacy Express /chat proxy fallback'
   );
   assert.ok(
     serviceSrc.includes('directRes.status === 401') &&
@@ -45,10 +47,12 @@ test('Appointment Agent Client & Hook Invariants: Voice API, Interruptions, Lang
 
   const hookSrc = fs.readFileSync('src/hooks/useAppointmentVoice.ts', 'utf8');
   assert.ok(
-    hookSrc.includes('SpeechRecognition') &&
-      hookSrc.includes('webkitSpeechRecognition') &&
-      hookSrc.includes('speechSynthesis'),
-    'useAppointmentVoice must implement browser SpeechRecognition / webkitSpeechRecognition and speechSynthesis'
+    hookSrc.includes('getAppointmentAgentLiveWsUrl') &&
+      hookSrc.includes('getValidAppointmentAuthToken') &&
+      hookSrc.includes('WebSocket') &&
+      hookSrc.includes('OUTPUT_SAMPLE_RATE = 24000') &&
+      hookSrc.includes('TARGET_INPUT_SAMPLE_RATE = 16000'),
+    'useAppointmentVoice must stream 16kHz PCM input and 24kHz PCM output over the authenticated Gemini Live WebSocket'
   );
   assert.ok(
     hookSrc.includes("DEFAULT_VOICE_LANGUAGE = 'en-US'") &&
@@ -56,14 +60,49 @@ test('Appointment Agent Client & Hook Invariants: Voice API, Interruptions, Lang
     'useAppointmentVoice must default to English (en-US) with extensible language configuration'
   );
   assert.ok(
-    hookSrc.includes('isListeningRef.current') && hookSrc.includes('speechTokenRef.current'),
-    'useAppointmentVoice must prevent duplicate mic sessions and stale TTS callbacks'
+    hookSrc.includes("case 'interrupted':") &&
+      hookSrc.includes("case 'tool_start':") &&
+      hookSrc.includes('stopAudioPlayback') &&
+      hookSrc.includes('cleanupCaptureAndSocket'),
+    'useAppointmentVoice must handle barge-in interruptions, tool execution state, and full AudioContext/mic cleanup'
   );
+
+  const toolsSrc = fs.readFileSync('src/server/appointmentAgentTools.ts', 'utf8');
   assert.ok(
-    hookSrc.includes("errCode === 'network'") &&
-      hookSrc.includes('startAudioRecorderCapture') &&
-      hookSrc.includes('transcribeAppointmentAudio'),
-    'useAppointmentVoice must fall back cleanly to MediaRecorder + server transcription on SpeechRecognition network errors'
+    toolsSrc.includes("from('silver_doctors')") &&
+      toolsSrc.includes("from('silver_appointments')") &&
+      toolsSrc.includes("from('app_users')") &&
+      toolsSrc.includes('search_doctors') &&
+      toolsSrc.includes('check_availability') &&
+      toolsSrc.includes('book_appointment') &&
+      toolsSrc.includes('list_my_appointments') &&
+      toolsSrc.includes('verified_in_database: true') &&
+      !toolsSrc.includes('Dr. Marcus Vance') &&
+      !toolsSrc.includes('DOC-7721'),
+    'appointmentAgentTools must query real Supabase tables with read-back verification and zero fabricated doctors'
+  );
+
+  const liveServerSrc = fs.readFileSync('src/server/liveAppointmentVoice.ts', 'utf8');
+  assert.ok(
+    liveServerSrc.includes('model: LIVE_MODEL') &&
+      liveServerSrc.includes("LIVE_MODEL = 'gemini-4-live'") &&
+      liveServerSrc.includes("apiVersion: 'v1beta'") &&
+      liveServerSrc.includes('APPOINTMENT_AGENT_LIVE_TOOLS') &&
+      liveServerSrc.includes('executeAppointmentTool') &&
+      liveServerSrc.includes('verifySupabaseUserAndPatient') &&
+      !liveServerSrc.includes('forward_to_appointment_agent'),
+    'liveAppointmentVoice server bridge must use gemini-4-live on v1beta, verify Supabase JWTs, and invoke shared real booking tools'
+  );
+
+  const textServerSrc = fs.readFileSync('src/server/appointmentAgentText.ts', 'utf8');
+  assert.ok(
+    textServerSrc.includes('TEXT_AGENT_MODELS') &&
+      textServerSrc.includes("'gemini-3.5-flash-lite'") &&
+      textServerSrc.includes('maxRetries: 0') &&
+      textServerSrc.includes('APPOINTMENT_AGENT_INTERACTIONS_TOOLS') &&
+      textServerSrc.includes('executeAppointmentTool') &&
+      textServerSrc.includes('store: false'),
+    'appointmentAgentText must use Gemini Interactions API with flash-lite failover, maxRetries: 0, and shared booking tools'
   );
 
   const orbSrc = fs.readFileSync('src/components/VoiceAgentOrb.tsx', 'utf8');
@@ -82,12 +121,57 @@ test('Appointment Agent Client & Hook Invariants: Voice API, Interruptions, Lang
     'AiAppointmentAgentPage must keep chat history isolated from the general hospital chatbot'
   );
   assert.ok(
-    pageSrc.includes('toggleMute') && pageSrc.includes('stopSpeaking'),
-    'AiAppointmentAgentPage must provide mute/unmute and stop-speaking controls'
+    pageSrc.includes('toggleMute') &&
+      pageSrc.includes('stopSpeaking') &&
+      pageSrc.includes('liveAssistantTranscript') &&
+      pageSrc.includes('onUserSpeechFinal') &&
+      pageSrc.includes('onAssistantSpeechFinal'),
+    'AiAppointmentAgentPage must provide mute/stop controls and render live patient and AI voice transcripts as chat bubbles'
   );
 });
 
-test('Appointment Agent Proxy & Transcription Endpoints: Require auth, validate input, and never fabricate outputs', async () => {
+test('normalizeTimeTo24Hour: Normalizes spoken 12-hour and 24-hour times strictly', () => {
+  assert.strictEqual(normalizeTimeTo24Hour('09:00'), '09:00');
+  assert.strictEqual(normalizeTimeTo24Hour('9:30'), '09:30');
+  assert.strictEqual(normalizeTimeTo24Hour('14:30:00'), '14:30');
+  assert.strictEqual(normalizeTimeTo24Hour('10:00 AM'), '10:00');
+  assert.strictEqual(normalizeTimeTo24Hour('2:30 pm'), '14:30');
+  assert.strictEqual(normalizeTimeTo24Hour('4 pm'), '16:00');
+  assert.strictEqual(normalizeTimeTo24Hour('12:00 PM'), '12:00');
+  assert.strictEqual(normalizeTimeTo24Hour('12:00 AM'), '00:00');
+  assert.strictEqual(normalizeTimeTo24Hour('25:00'), null);
+  assert.strictEqual(normalizeTimeTo24Hour('13:00 PM'), null);
+  assert.strictEqual(normalizeTimeTo24Hour('after lunch'), null);
+  assert.strictEqual(normalizeTimeTo24Hour(''), null);
+});
+
+test('mergeTranscriptChunk: Accumulates Gemini Live voice transcripts cleanly without duplicates or broken words', () => {
+  let acc = '';
+  acc = mergeTranscriptChunk(acc, 'Hello');
+  acc = mergeTranscriptChunk(acc, ' there');
+  acc = mergeTranscriptChunk(acc, ',');
+  acc = mergeTranscriptChunk(acc, ' how can I help?');
+  assert.strictEqual(acc, 'Hello there, how can I help?');
+
+  let word = mergeTranscriptChunk('', 'appoint');
+  word = mergeTranscriptChunk(word, 'ment');
+  assert.strictEqual(word, 'appointment');
+
+  const sentences = mergeTranscriptChunk('Sure!', 'What date works best?');
+  assert.strictEqual(sentences, 'Sure! What date works best?');
+
+  assert.strictEqual(
+    mergeTranscriptChunk('I want to book', 'I want to book cardiology tomorrow'),
+    'I want to book cardiology tomorrow'
+  );
+
+  assert.strictEqual(
+    mergeTranscriptChunk('Book cardiology tomorrow', 'tomorrow'),
+    'Book cardiology tomorrow'
+  );
+});
+
+test('Appointment Agent Endpoints: Require auth, validate input, and never fabricate outputs', async () => {
   let serverReachable = true;
   try {
     await fetch('http://localhost:3000/api/config');
@@ -95,6 +179,32 @@ test('Appointment Agent Proxy & Transcription Endpoints: Require auth, validate 
     serverReachable = false;
   }
   if (!serverReachable) return;
+
+  // Unified text assistant route checks
+  const noAuthAssistantRes = await fetch('http://localhost:3000/api/appointment-agent/assistant', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: 'test-session', message: 'Find a cardiologist' }),
+  });
+  assert.strictEqual(
+    noAuthAssistantRes.status,
+    401,
+    'Assistant endpoint must reject unauthenticated requests with 401'
+  );
+
+  const invalidTokenAssistantRes = await fetch('http://localhost:3000/api/appointment-agent/assistant', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer mediai_fake_preview_token',
+    },
+    body: JSON.stringify({ session_id: 'test-session', message: 'Find a cardiologist' }),
+  });
+  assert.strictEqual(
+    invalidTokenAssistantRes.status,
+    401,
+    'Assistant endpoint must reject non-JWT preview tokens with 401'
+  );
 
   const noAuthRes = await fetch('http://localhost:3000/api/appointment-agent/chat', {
     method: 'POST',
@@ -126,19 +236,6 @@ test('Appointment Agent Proxy & Transcription Endpoints: Require auth, validate 
     body: JSON.stringify({ message: '   ' }),
   });
   assert.strictEqual(emptyMsgRes.status, 400, 'Proxy must reject empty messages with 400');
-
-  const unreachableRes = await fetch('http://localhost:3000/api/appointment-agent/chat', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer test-token-for-validation',
-    },
-    body: JSON.stringify({ message: 'Schedule follow-up', session_id: 'test-session' }),
-  });
-  const json = await unreachableRes.json();
-  if (!unreachableRes.ok) {
-    assert.strictEqual(json.success, false, 'Must fail cleanly without fabricating AI responses when the Appointment Agent is unavailable');
-  }
 });
 
 test('validateSupabaseAccessToken: Accepts only non-expired 3-segment user JWTs', () => {
@@ -158,21 +255,18 @@ test('validateSupabaseAccessToken: Accepts only non-expired 3-segment user JWTs'
     token: validJwt,
   });
 
-  // Single-segment legacy/opaque token
   assert.deepStrictEqual(validateSupabaseAccessToken('mediai_legacy_opaque_token'), {
     valid: false,
     expired: false,
     token: null,
   });
 
-  // Two-segment malformed token
   assert.deepStrictEqual(validateSupabaseAccessToken('part1.part2'), {
     valid: false,
     expired: false,
     token: null,
   });
 
-  // Supabase anon / service_role API keys
   const anonKeyJwt = `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({
     role: 'anon',
     iss: 'supabase',
@@ -187,7 +281,6 @@ test('validateSupabaseAccessToken: Accepts only non-expired 3-segment user JWTs'
   })}.sig_part_abc`;
   assert.strictEqual(validateSupabaseAccessToken(serviceRoleJwt).valid, false);
 
-  // Unsigned alg: "none" JWT
   const unsignedJwt = `${b64url({ alg: 'none', typ: 'JWT' })}.${b64url({
     sub: 'user-123',
     role: 'authenticated',
@@ -195,7 +288,6 @@ test('validateSupabaseAccessToken: Accepts only non-expired 3-segment user JWTs'
   })}.sig_part_abc`;
   assert.strictEqual(validateSupabaseAccessToken(unsignedJwt).valid, false);
 
-  // Expired JWT
   const expiredJwt = `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({
     sub: 'user-123',
     role: 'authenticated',
@@ -207,7 +299,6 @@ test('validateSupabaseAccessToken: Accepts only non-expired 3-segment user JWTs'
     token: null,
   });
 
-  // Expired session timestamp even when JWT exp is in the future
   assert.deepStrictEqual(validateSupabaseAccessToken(validJwt, pastExp), {
     valid: false,
     expired: true,

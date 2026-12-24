@@ -25,6 +25,8 @@ import {
   useAppointmentVoice,
   AgentVoiceState,
   DEFAULT_VOICE_LANGUAGE,
+  SUPPORTED_VOICE_LANGUAGES,
+  type LangGraphVoiceTurn,
 } from '../hooks/useAppointmentVoice';
 import { VoiceAgentOrb } from './VoiceAgentOrb';
 import { sendAppointmentAgentMessage } from '../services/appointmentAgentService';
@@ -43,6 +45,7 @@ export interface AppointmentAgentMessage {
 interface AiAppointmentAgentPageProps {
   patientKey?: string;
   onBackToDashboard: () => void;
+  onAppointmentBooked?: (appointment: Record<string, unknown>) => void;
 }
 
 const WELCOME_MESSAGE =
@@ -199,13 +202,14 @@ const TypingIndicator: React.FC<TypingIndicatorProps> = ({ label, reducedMotion 
 export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
   patientKey,
   onBackToDashboard,
+  onAppointmentBooked,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const scopeId = patientKey || 'patient';
   const historyStorageKey = `mediai_appointment_agent_history_${scopeId}`;
   const sessionStorageKey = `mediai_appointment_agent_session_${scopeId}`;
 
-  const [language] = useState<string>(DEFAULT_VOICE_LANGUAGE);
+  const [language, setLanguage] = useState<string>(DEFAULT_VOICE_LANGUAGE);
 
   const [sessionId, setSessionId] = useState<string>(() => {
     try {
@@ -250,6 +254,9 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
 
   const languageRef = useRef(language);
   languageRef.current = language;
+
+  const onAppointmentBookedRef = useRef(onAppointmentBooked);
+  onAppointmentBookedRef.current = onAppointmentBooked;
 
   useEffect(() => {
     try {
@@ -341,6 +348,12 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
           };
           setMessages((prev) => [...prev, aiMsg]);
           speakRef.current(response.reply);
+          if (
+            response.appointment &&
+            typeof response.appointment.appointment_id === 'string'
+          ) {
+            onAppointmentBookedRef.current?.(response.appointment);
+          }
         } else {
           const errorText =
             response.error ||
@@ -385,13 +398,81 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
     [submitToAgent]
   );
 
+  const handleUserSpeechFinal = useCallback((transcript: string) => {
+    const clean = transcript.trim();
+    if (!clean) return;
+    const now = new Date();
+    const timeLabel = formatMessageTime(now);
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (
+        last &&
+        last.sender === 'patient' &&
+        last.text.trim().toLowerCase() === clean.toLowerCase()
+      ) {
+        return prev;
+      }
+      const patientMsg: AppointmentAgentMessage = {
+        id: `patient-voice-${now.getTime()}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: 'patient',
+        text: clean,
+        timestamp: timeLabel,
+        inputMode: 'voice',
+      };
+      return [...prev, patientMsg];
+    });
+  }, []);
+
+  const handleAssistantSpeechFinal = useCallback((replyText: string) => {
+    const clean = replyText.trim();
+    if (!clean) return;
+    const now = new Date();
+    const timeLabel = formatMessageTime(now);
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (
+        last &&
+        last.sender === 'ai' &&
+        last.text.trim().toLowerCase() === clean.toLowerCase()
+      ) {
+        return prev;
+      }
+      const aiMsg: AppointmentAgentMessage = {
+        id: `ai-voice-${now.getTime()}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: 'ai',
+        text: clean,
+        timestamp: timeLabel,
+      };
+      return [...prev, aiMsg];
+    });
+  }, []);
+
+  const handleLangGraphVoiceTurn = useCallback(
+    (turn: LangGraphVoiceTurn) => {
+      if (turn.sessionId && turn.sessionId !== sessionIdRef.current) {
+        sessionIdRef.current = turn.sessionId;
+        setSessionId(turn.sessionId);
+      }
+      if (turn.userMessage) {
+        handleUserSpeechFinal(turn.userMessage);
+      }
+      if (turn.agentReply) {
+        handleAssistantSpeechFinal(turn.agentReply);
+      }
+    },
+    [handleAssistantSpeechFinal, handleUserSpeechFinal]
+  );
+
   const {
     isListening,
     isSpeechDetected,
     isTranscribing,
     isSpeaking,
+    isConnecting,
+    isConnected,
     isMuted,
     interimTranscript,
+    liveAssistantTranscript,
     voiceError,
     isRecognitionSupported,
     startListening,
@@ -400,15 +481,23 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
     stopSpeaking,
     toggleMute,
     clearVoiceError,
+    sendTextContext,
   } = useAppointmentVoice({
     language,
+    sessionId,
     onTranscriptReady: handleVoiceTranscript,
+    onUserSpeechFinal: handleUserSpeechFinal,
+    onAssistantSpeechFinal: handleAssistantSpeechFinal,
+    onLangGraphTurn: handleLangGraphVoiceTurn,
+    onAppointmentBooked: (apt) => {
+      onAppointmentBookedRef.current?.(apt);
+    },
   });
 
   speakRef.current = speak;
   stopSpeakingRef.current = stopSpeaking;
 
-  const isBusy = isThinking || isTranscribing;
+  const isBusy = isThinking || isTranscribing || isConnecting;
   const hasConversationMessages = messages.some((m) => m.sender === 'patient');
 
   const voiceState: AgentVoiceState = isBusy
@@ -423,14 +512,24 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
     if (!isMinimized) {
       messagesEndRef.current?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
     }
-  }, [messages, interimTranscript, isThinking, isTranscribing, isMinimized, prefersReducedMotion]);
+  }, [
+    messages,
+    interimTranscript,
+    liveAssistantTranscript,
+    isThinking,
+    isTranscribing,
+    isConnecting,
+    isMinimized,
+    prefersReducedMotion,
+  ]);
 
   const sendTypedMessage = () => {
-    if (!inputValue.trim() || isBusy) return;
-    if (isListening) {
-      stopListening(true);
+    const trimmed = inputValue.trim();
+    if (!trimmed || isThinking || isTranscribing) return;
+    if (isConnected) {
+      sendTextContext(trimmed);
     }
-    submitToAgent(inputValue, 'text');
+    submitToAgent(trimmed, 'text');
     textareaRef.current?.focus();
   };
 
@@ -581,6 +680,24 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
 
           {/* Functional Header Controls */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <label htmlFor="voice-language-select" className="sr-only">
+              Voice language
+            </label>
+            <select
+              id="voice-language-select"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value)}
+              title="Voice conversation language"
+              aria-label="Voice conversation language"
+              className="hidden sm:block h-10 px-2.5 rounded-xl border border-[#DCE5EC] bg-white hover:bg-[#F8FAFC] text-xs font-medium text-[#172B4D] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D9488]"
+            >
+              {SUPPORTED_VOICE_LANGUAGES.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
             {isSpeaking && (
               <button
                 type="button"
@@ -652,10 +769,14 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
                 isSpeechDetected={isSpeechDetected}
                 interimTranscript={interimTranscript}
                 statusHint={
-                  isTranscribing
-                    ? 'Transcribing your voice...'
+                  isConnecting
+                    ? 'Connecting to MediAI real-time voice...'
+                    : isTranscribing
+                    ? 'Syncing with appointment workflow...'
                     : isThinking && isSlowResponse
                     ? 'Waking up the appointment assistant — first reply may take up to a minute...'
+                    : isConnected
+                    ? 'Live voice active — speak naturally or interrupt anytime'
                     : undefined
                 }
                 onOrbClick={handleOrbClick}
@@ -686,18 +807,47 @@ export const AiAppointmentAgentPage: React.FC<AiAppointmentAgentPageProps> = ({
                     <div className="max-w-[84%] sm:max-w-[75%] px-4 py-2.5 text-sm leading-relaxed rounded-2xl rounded-br-md border border-dashed border-emerald-400 bg-[#ECFDF5] text-[#065F46]">
                       <p className="italic break-words">{interimTranscript}</p>
                     </div>
-                    <span className="mt-1 px-1 text-[11px] text-[#059669]">
-                      Listening...
+                    <span className="mt-1 px-1 text-[11px] text-[#059669] flex items-center gap-1">
+                      <Mic size={10} aria-hidden="true" />
+                      <span>Listening...</span>
                     </span>
                   </motion.div>
                 )}
 
-                {isBusy && (
+                {liveAssistantTranscript && (
+                  <motion.div
+                    key="live-assistant-transcript"
+                    initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    className="flex items-end gap-2.5 justify-start"
+                    aria-live="polite"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 mb-5 border bg-[#ECFDF5] border-teal-200/80 text-[#0D9488]"
+                    >
+                      <Stethoscope size={15} />
+                    </div>
+                    <div className="flex flex-col max-w-[84%] sm:max-w-[75%] items-start">
+                      <div className="px-4 py-3 text-[14.5px] leading-relaxed bg-white text-[#172B4D] border border-dashed border-teal-300 rounded-2xl rounded-bl-md shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
+                        <p className="whitespace-pre-wrap break-words">{liveAssistantTranscript}</p>
+                      </div>
+                      <span className="mt-1 px-1 text-[11px] text-[#0F766E] flex items-center gap-1.5">
+                        <Volume2 size={10} aria-hidden="true" />
+                        <span>MediAI is speaking...</span>
+                      </span>
+                    </div>
+                  </motion.div>
+                )}
+
+                {isBusy && !liveAssistantTranscript && (
                   <TypingIndicator
                     key="typing-indicator"
                     label={
-                      isTranscribing
-                        ? 'Transcribing your voice...'
+                      isConnecting
+                        ? 'Connecting live voice...'
+                        : isTranscribing
+                        ? 'Updating appointment workflow...'
                         : isSlowResponse
                         ? 'Waking up the appointment assistant — this may take up to a minute on first load...'
                         : 'MediAI is thinking...'

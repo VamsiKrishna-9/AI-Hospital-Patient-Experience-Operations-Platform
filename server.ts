@@ -89,6 +89,14 @@ import {
   validateAppointmentTimeSlot,
   validateHospitalBranch,
 } from './src/server/bookingValidation';
+import { attachAppointmentLiveVoiceServer } from './src/server/liveAppointmentVoice';
+import { verifySupabaseUserAndPatient } from './src/server/appointmentAgentTools';
+import { runAppointmentAgentTextTurn } from './src/server/appointmentAgentText';
+import {
+  loadPatientNotifications,
+  markPatientNotificationsRead,
+  upsertAppointmentNotification,
+} from './src/server/appointmentNotifications';
 
 // Load local .env only for variables that are missing or empty in the host environment.
 // Never overwrite non-empty server/hosting secrets (e.g., AI Studio / Cloud Run env vars).
@@ -3104,7 +3112,7 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
         hospital_branch: doc?.hospital_branch || doc?.city || 'Main Campus',
         department_name: a.department_name || doc?.department_name || '',
         appointment_date: a.appointment_date,
-        appointment_time: a.appointment_time,
+        appointment_time: String(a.appointment_time || '').slice(0, 5),
         appointment_type: a.appointment_type || a.consultation_type || 'In-Person',
         consultation_type: a.appointment_type || a.consultation_type || 'In-Person',
         booking_channel: a.booking_channel || 'Online Portal',
@@ -3273,21 +3281,30 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
       };
     });
 
+    // 7. Load DB-backed deduplicated patient notifications (deriving cleanly from verified appointments if migration is pending)
+    const { notifications, source: notificationSource } = await loadPatientNotifications(
+      adminClient,
+      patientId,
+      allAppointments
+    );
+
     return res.json({
       success: true,
       data: {
         patient,
         upcomingAppointments,
+        allAppointments,
         completedEncounters,
         labReports,
         prescriptions,
         feedbackList,
-        notifications: [],
+        notifications,
         backendStatus: {
           connected: true,
           engine: 'Supabase PostgreSQL',
           schema: 'Canonical Silver Schema',
           notice: 'Live Database',
+          notificationSource,
         },
       },
     });
@@ -3297,6 +3314,20 @@ app.get('/api/patient/dashboard', authenticateToken, requirePatientRole, async (
       message: `Failed to load patient dashboard: ${sanitizeError(err)}`,
     });
   }
+});
+
+// 8b. Mark Patient Notifications as Read
+app.post('/api/patient/notifications/read', authenticateToken, requirePatientRole, async (req: Request, res: Response) => {
+  const patientId = (req as any).authenticatedPatientId;
+  const adminClient = getSupabaseAdmin();
+  if (!adminClient || !patientId) {
+    return res.json({ success: true, persisted: false });
+  }
+  const notificationIds = Array.isArray(req.body?.ids)
+    ? req.body.ids.filter((id: unknown): id is string => typeof id === 'string')
+    : undefined;
+  const result = await markPatientNotificationsRead(adminClient, patientId, notificationIds);
+  return res.json(result);
 });
 
 // 9. Submit Patient Feedback
@@ -4112,6 +4143,18 @@ app.post('/api/booking/create', authenticateToken, requirePatientRole, async (re
       created_at: appointmentData.created_at,
     };
 
+    await upsertAppointmentNotification(client, {
+      patientId,
+      appointmentId: appointmentData.appointment_id,
+      doctorName: doctor.doctor_name || 'Assigned Physician',
+      specialty: (doctor as any).specialization || doctor.specialty || null,
+      appointmentDate: appointmentData.appointment_date,
+      appointmentTime: String(appointmentData.appointment_time || normalizedTime).slice(0, 5),
+      status: appointmentData.status,
+      eventKind:
+        String(appointmentData.status || '').toLowerCase() === 'confirmed' ? 'confirmed' : 'booked',
+    });
+
     return res.json({
       success: true,
       message: 'Appointment scheduled successfully.',
@@ -4179,6 +4222,23 @@ app.post('/api/booking/cancel', authenticateToken, requirePatientRole, async (re
         message: error?.message || `Appointment not found, does not belong to patient ${patientId}, or is not in cancellable state.`,
       });
     }
+
+    const { data: docInfo } = await client
+      .from('silver_doctors')
+      .select('doctor_name, specialty')
+      .eq('doctor_id', data.doctor_id)
+      .maybeSingle();
+
+    await upsertAppointmentNotification(client, {
+      patientId,
+      appointmentId: data.appointment_id,
+      doctorName: docInfo?.doctor_name || 'Assigned Physician',
+      specialty: docInfo?.specialty || null,
+      appointmentDate: data.appointment_date,
+      appointmentTime: String(data.appointment_time || '').slice(0, 5),
+      status: data.status || 'Cancelled',
+      eventKind: 'cancelled',
+    });
 
     return res.json({
       success: true,
@@ -9120,6 +9180,71 @@ app.delete('/api/ai/session/:sessionId', async (req: Request, res: Response) => 
 });
 
 // ============================================================================
+// UNIFIED APPOINTMENT AGENT (Gemini Interactions + Shared Live Supabase Tools)
+// ============================================================================
+
+app.post('/api/appointment-agent/assistant', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({
+      success: false,
+      detail: 'Authentication required. Please sign in again to continue with the Appointment Agent.',
+    });
+  }
+
+  const token = authHeader.slice(7).trim();
+  const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const rawSessionId = typeof req.body?.session_id === 'string' ? req.body.session_id.trim() : '';
+
+  if (!rawMessage) {
+    return res.status(400).json({
+      success: false,
+      detail: 'Message cannot be empty.',
+    });
+  }
+  if (rawMessage.length > 4000) {
+    return res.status(400).json({
+      success: false,
+      detail: 'Message exceeds maximum length of 4000 characters.',
+    });
+  }
+  if (!rawSessionId || rawSessionId.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(rawSessionId)) {
+    return res.status(400).json({
+      success: false,
+      detail: 'A valid session_id is required.',
+    });
+  }
+
+  const auth = await verifySupabaseUserAndPatient(token);
+  if (!auth.valid) {
+    return res.status(auth.statusCode || 401).json({
+      success: false,
+      detail: auth.error || 'Authentication failed. Please sign in again.',
+    });
+  }
+
+  const result = await runAppointmentAgentTextTurn({
+    auth,
+    sessionId: rawSessionId,
+    message: rawMessage,
+  });
+
+  if (!result.ok) {
+    return res.status(result.statusCode || 500).json({
+      success: false,
+      detail: result.error || 'The appointment agent encountered an internal error.',
+    });
+  }
+
+  return res.json({
+    success: true,
+    session_id: result.sessionId || rawSessionId,
+    reply: result.reply,
+    ...(result.bookedAppointment ? { appointment: result.bookedAppointment } : {}),
+  });
+});
+
+// ============================================================================
 // PYTHON FASTAPI APPOINTMENT AGENT PROXY (Render FastAPI /chat)
 // ============================================================================
 
@@ -9408,6 +9533,8 @@ async function startServer() {
       console.log(`[MediAI] Status: Ready for Supabase PostgreSQL database integration.`);
     }
   });
+
+  attachAppointmentLiveVoiceServer(server);
 
   // Probe database connection in background so server listens on port 3000 immediately
   refreshDatabaseConnection()

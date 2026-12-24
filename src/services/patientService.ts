@@ -520,6 +520,19 @@ class PatientService {
       };
     }
   }
+
+  public async markNotificationsRead(ids?: string[]): Promise<boolean> {
+    try {
+      const res = await this.authenticatedFetch('/api/patient/notifications/read', {
+        method: 'POST',
+        body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      return Boolean(res.ok && data?.success);
+    } catch {
+      return false;
+    }
+  }
 }
 
 export const patientService = new PatientService();

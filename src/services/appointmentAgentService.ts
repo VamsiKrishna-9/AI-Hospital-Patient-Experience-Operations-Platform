@@ -16,11 +16,12 @@ export interface AppointmentAgentResponse {
   success: boolean;
   reply?: string;
   sessionId?: string;
+  appointment?: Record<string, unknown>;
   error?: string;
   statusCode?: number;
 }
 
-const DEFAULT_FASTAPI_BASE_URL = 'https://mediai-intelligent-appointment-agent.onrender.com';
+export const DEFAULT_FASTAPI_BASE_URL = 'https://mediai-intelligent-appointment-agent.onrender.com';
 const CHAT_REQUEST_TIMEOUT_MS = 70000;
 const TOKEN_EXPIRY_BUFFER_SECONDS = 30;
 const BASE64URL_SEGMENT_REGEX = /^[A-Za-z0-9_-]+$/;
@@ -68,10 +69,15 @@ function logAuthDiagnostic(
   logger(`[MediAI][AppointmentAgentAuth] ${event}`, details);
 }
 
+const DEFAULT_ASSISTANT_ENDPOINT = '/api/appointment-agent/assistant';
+
 function resolveDirectChatEndpoint(): string {
   const configured = ((import.meta as any).env?.VITE_APPOINTMENT_AGENT_URL as string | undefined)?.trim();
-  const base = (configured || DEFAULT_FASTAPI_BASE_URL).replace(/\/+$/, '');
-  return base.endsWith('/chat') ? base : `${base}/chat`;
+  if (!configured) {
+    return DEFAULT_ASSISTANT_ENDPOINT;
+  }
+  const base = configured.replace(/\/+$/, '');
+  return base.endsWith('/chat') || base.endsWith('/assistant') ? base : `${base}/chat`;
 }
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
@@ -732,6 +738,10 @@ export async function sendAppointmentAgentMessage(
         errorMessage = `Invalid request payload (HTTP 422): ${
           serverDetail || 'The request body did not match the backend { session_id, message } schema.'
         }`;
+      } else if (directRes.status === 429) {
+        errorMessage =
+          serverDetail ||
+          'The AI appointment assistant has reached its temporary rate limit (HTTP 429). Please wait a moment and try again, or use Voice Chat.';
       } else if (directRes.status === 502 || directRes.status === 503 || directRes.status === 504) {
         errorMessage = `Appointment Agent unavailable (HTTP ${directRes.status}): ${
           serverDetail ||
@@ -764,6 +774,13 @@ export async function sendAppointmentAgentMessage(
       };
     }
 
+    const bookedAppointment =
+      directRes.data?.appointment &&
+      typeof directRes.data.appointment === 'object' &&
+      typeof directRes.data.appointment.appointment_id === 'string'
+        ? (directRes.data.appointment as Record<string, unknown>)
+        : undefined;
+
     return {
       success: true,
       reply,
@@ -773,6 +790,7 @@ export async function sendAppointmentAgentMessage(
           : typeof directRes.data?.sessionId === 'string'
           ? directRes.data.sessionId
           : sessionId,
+      ...(bookedAppointment ? { appointment: bookedAppointment } : {}),
     };
   } catch (directErr: any) {
     const durationMs = Date.now() - startedAt;
@@ -940,4 +958,21 @@ export async function transcribeAppointmentAudio(
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+export async function getValidAppointmentAuthToken(): Promise<{
+  token: string | null;
+  error?: string;
+}> {
+  const result = await getAuthenticatedSupabaseToken('chat');
+  return {
+    token: result.token,
+    error: result.error,
+  };
+}
+
+export function getAppointmentAgentLiveWsUrl(): string {
+  const protocol = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const host = typeof window !== 'undefined' ? window.location.host : 'localhost:3000';
+  return `${protocol}//${host}/api/appointment-agent/live`;
 }

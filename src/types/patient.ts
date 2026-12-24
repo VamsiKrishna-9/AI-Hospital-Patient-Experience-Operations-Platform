@@ -209,16 +209,25 @@ export interface FeedbackRecord {
 
 export interface NotificationItem {
   id: string;
+  event_key?: string;
+  appointment_id?: string;
   title: string;
   message: string;
   timestamp: string;
+  created_at?: string;
   type: 'appointment' | 'lab' | 'prescription' | 'feedback' | 'general';
+  status?: string;
+  doctor_name?: string;
+  specialty?: string;
+  appointment_date?: string;
+  appointment_time?: string;
   read: boolean;
 }
 
 export interface PatientDashboardData {
   patient: PatientProfile;
   upcomingAppointments: AppointmentRecord[];
+  allAppointments?: AppointmentRecord[];
   completedEncounters: EncounterRecord[];
   labReports: LabResultRecord[];
   prescriptions: PrescriptionRecord[];
@@ -231,6 +240,7 @@ export interface PatientDashboardData {
     schema: string;
     notice?: string;
     mode?: string;
+    notificationSource?: 'database' | 'derived_from_appointments';
   };
 }
 
